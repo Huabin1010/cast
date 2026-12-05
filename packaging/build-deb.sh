@@ -97,21 +97,9 @@ RestartSec=3
 WantedBy=graphical-session.target
 EOF
 
-cat > "$ROOT/usr/share/doc/$PKG/README.md" <<'EOF'
-# cast
-
-AirPlay、DLNA、Miracast 三合一投屏接收端，同一时间只允许一路投屏。
-
-- 桌面控制面板：应用菜单里的「投屏中心」，或运行 `cast-gui`
-- 用户级服务：`systemctl --user enable --now cast-hub`
-- Miracast 需要 root 服务：`sudo systemctl enable --now cast-p2pd`
-  （还需要把无线网卡从 NetworkManager 接管中排除，详见项目 README 或 install.sh）
-- 无线网卡切换：`cast-netmode status` 查看，`sudo cast-netmode wifi` / `sudo cast-netmode miracast` 切换；
-  也可以直接用「投屏中心」里的「无线网卡」按钮
-- 不启用 ADB / scrcpy 投屏，也不会自动检测 USB 设备
-
-卸载：`sudo apt remove cast`
-EOF
+install -m 644 README.md "$ROOT/usr/share/doc/$PKG/README.md"
+install -m 644 README.zh-CN.md "$ROOT/usr/share/doc/$PKG/README.zh-CN.md"
+install -m 644 LICENSE "$ROOT/usr/share/doc/$PKG/LICENSE"
 
 echo "==> 计算运行时依赖"
 mkdir -p "$DIST/.shlibdeps/debian"
@@ -207,7 +195,9 @@ EOF
 chmod 755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm"
 chmod 644 "$ROOT/lib/systemd/system/cast-p2pd.service" \
   "$ROOT/usr/lib/systemd/user/cast-hub.service" \
-  "$ROOT/usr/share/doc/$PKG/README.md"
+  "$ROOT/usr/share/doc/$PKG/README.md" \
+  "$ROOT/usr/share/doc/$PKG/README.zh-CN.md" \
+  "$ROOT/usr/share/doc/$PKG/LICENSE"
 find "$ROOT" -type d -exec chmod 755 {} +
 
 echo "==> 打包"
