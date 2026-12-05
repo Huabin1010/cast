@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/cast-core",
+    "crates/cast-hub",
+    "crates/cast-p2pd",
+    "crates/cast-netmode",
+    "gui",
+]
+resolver = "2"
+
+[workspace.package]
+version = "2026.12.5"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+strip = true
+
+[patch.crates-io]
+gpui-pre = { path = "gui/vendor/gpui-pre" }
+gpui-pre-macros = { path = "gui/vendor/gpui-pre-macros" }
+gpui-pre-linux = { path = "gui/vendor/gpui-pre-linux" }

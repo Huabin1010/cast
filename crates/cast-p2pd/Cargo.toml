@@ -1,0 +1,15 @@
+[package]
+name = "cast-p2pd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cast-p2pd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cast-core = { path = "../cast-core" }
+libc.workspace = true
+regex.workspace = true

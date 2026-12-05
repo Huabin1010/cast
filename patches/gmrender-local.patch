@@ -1,0 +1,352 @@
+diff --git a/src/output_gstreamer.c b/src/output_gstreamer.c
+index 7a3a0c4..692718e 100644
+--- a/src/output_gstreamer.c
++++ b/src/output_gstreamer.c
+@@ -38,6 +38,11 @@
+ #include <unistd.h>
+ #include <inttypes.h>
+ 
++#ifdef HAVE_X11_FULLSCREEN
++#include <gst/video/navigation.h>
++#include <X11/Xlib.h>
++#endif
++
+ #include "logging.h"
+ #include "upnp_connmgr.h"
+ #include "output_module.h"
+@@ -144,9 +149,103 @@ static GstState get_current_player_state() {
+ 	return state;
+ }
+ 
++/* Local patch: X11 video window full-screen handling.
++ * With --gstout-fullscreen the X11 window of xvimagesink/ximagesink is put
++ * into full-screen whenever it appears or a new stream starts.
++ * Esc leaves full-screen (window mode), F11 toggles. */
++static gboolean fullscreen_opt = FALSE;
++#ifdef HAVE_X11_FULLSCREEN
++static Display *x_display_ = NULL;
++static Window x_window_ = 0;
++static gboolean x_fullscreen_ = FALSE;
++
++static int x11_ignore_errors(Display *d, XErrorEvent *e) {
++	(void)d; (void)e;
++	return 0;
++}
++
++static void x11_set_fullscreen(gboolean on) {
++	if (!x_window_) return;
++	if (!x_display_) {
++		x_display_ = XOpenDisplay(NULL);
++		if (!x_display_) {
++			Log_error("gstreamer", "fullscreen: cannot open X display");
++			return;
++		}
++		XSetErrorHandler(x11_ignore_errors);
++	}
++	XEvent ev;
++	memset(&ev, 0, sizeof(ev));
++	ev.xclient.type = ClientMessage;
++	ev.xclient.window = x_window_;
++	ev.xclient.message_type = XInternAtom(x_display_, "_NET_WM_STATE", False);
++	ev.xclient.format = 32;
++	ev.xclient.data.l[0] = on ? 1 : 0;   /* _NET_WM_STATE_ADD / REMOVE */
++	ev.xclient.data.l[1] = XInternAtom(x_display_, "_NET_WM_STATE_FULLSCREEN", False);
++	ev.xclient.data.l[3] = 1;            /* source: normal application */
++	XSendEvent(x_display_, DefaultRootWindow(x_display_), False,
++		   SubstructureRedirectMask | SubstructureNotifyMask, &ev);
++	if (on) XRaiseWindow(x_display_, x_window_);
++	XFlush(x_display_);
++	x_fullscreen_ = on;
++	Log_info("gstreamer", "fullscreen %s (window 0x%lx)", on ? "on" : "off",
++		 (unsigned long)x_window_);
++}
++
++/* runs in the main loop; also repeated once shortly after, in case the
++ * window manager had not managed the new window yet. */
++static gboolean x11_fullscreen_idle(gpointer data) {
++	(void)data;
++	x11_set_fullscreen(TRUE);
++	return G_SOURCE_REMOVE;
++}
++
++static void request_fullscreen(void) {
++	if (!fullscreen_opt) return;
++	g_idle_add(x11_fullscreen_idle, NULL);
++	g_timeout_add(600, x11_fullscreen_idle, NULL);
++}
++
++static void handle_element_message(GstMessage *msg) {
++	const GstStructure *s = gst_message_get_structure(msg);
++	if (s && gst_structure_has_name(s, "have-window-handle")) {
++		guint64 handle = 0;
++		const GValue *v = gst_structure_get_value(s, "window-handle");
++		if (v && G_VALUE_HOLDS_UINT64(v)) handle = g_value_get_uint64(v);
++		else if (v && G_VALUE_HOLDS_ULONG(v)) handle = g_value_get_ulong(v);
++		else if (v && G_VALUE_HOLDS_UINT(v)) handle = g_value_get_uint(v);
++		if (handle) {
++			x_window_ = (Window)handle;
++			Log_info("gstreamer", "video window 0x%lx", (unsigned long)x_window_);
++			request_fullscreen();
++		}
++		return;
++	}
++	if (!x_window_ ||
++	    gst_navigation_message_get_type(msg) != GST_NAVIGATION_MESSAGE_EVENT)
++		return;
++	GstEvent *event = NULL;
++	if (!gst_navigation_message_parse_event(msg, &event) || !event) return;
++	const gchar *key = NULL;
++	if (gst_navigation_event_get_type(event) == GST_NAVIGATION_EVENT_KEY_PRESS &&
++	    gst_navigation_event_parse_key_event(event, &key) && key) {
++		if (strcmp(key, "Escape") == 0) {
++			if (x_fullscreen_) x11_set_fullscreen(FALSE);
++		} else if (strcmp(key, "F11") == 0) {
++			x11_set_fullscreen(!x_fullscreen_);
++		}
++	}
++	gst_event_unref(event);
++}
++#else
++static void request_fullscreen(void) {}
++#endif
++
+ static int output_gstreamer_play(output_transition_cb_t callback) {
+ 	play_trans_callback_ = callback;
+ 	if (get_current_player_state() != GST_STATE_PAUSED) {
++		/* new stream (not a resume from pause): back to full-screen */
++		request_fullscreen();
+ 		if (gst_element_set_state(player_, GST_STATE_READY) ==
+ 		    GST_STATE_CHANGE_FAILURE) {
+ 			Log_error("gstreamer", "setting play state failed (1)");
+@@ -346,6 +445,12 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
+ 			  msgSrcName, err->message, debug);
+ 		g_error_free(err);
+ 		g_free(debug);
++		/* local patch: a fatal pipeline error (e.g. the video window was
++		 * closed) ends the cast, so report STOPPED to the controller. */
++		gst_element_set_state(player_, GST_STATE_READY);
++		if (play_trans_callback_) {
++			play_trans_callback_(PLAY_STOPPED);
++		}
+ 
+ 		break;
+ 	}
+@@ -398,6 +503,11 @@ static gboolean my_bus_callback(GstBus * bus, GstMessage * msg,
+                         gst_element_set_state(player_, GST_STATE_PLAYING);
+ 		break;
+         }
++#ifdef HAVE_X11_FULLSCREEN
++	case GST_MESSAGE_ELEMENT:
++		handle_element_message(msg);
++		break;
++#endif
+ 	default:
+ 		/*
+ 		g_print("GStreamer: %s: unhandled message type %d (%s)\n",
+@@ -440,6 +550,9 @@ static GOptionEntry option_entries[] = {
+         { "gstout-buffer-duration", 0, 0, G_OPTION_ARG_DOUBLE, &buffer_duration,
+           "The size of the buffer in seconds. Set to zero to disable buffering.",
+           NULL },
++        { "gstout-fullscreen", 0, 0, G_OPTION_ARG_NONE, &fullscreen_opt,
++          "Show X11 video window full-screen (Esc: window mode, F11: toggle).",
++	  NULL },
+         { "gstout-initial-volume-db", 0, 0, G_OPTION_ARG_DOUBLE, &initial_db,
+           "GStreamer initial volume in decibel (e.g. 0.0 = max; -6 = 1/2 max) ",
+ 	  NULL },
+@@ -535,6 +648,133 @@ static void prepare_next_stream(GstElement *obj, gpointer userdata) {
+ 	}
+ }
+ 
++/* Local patch: debug overlay showing resolution (bottom-left) and frame rate
++ * (bottom-right) in green, matching the MSI Afterburner style OSD. */
++#define CAST_OSD_COLOR 0xff00ff00u
++#define CAST_OSD_UPDATE_US 500000
++
++static const char cast_osd_launch_fragment[] =
++    "videoconvert ! "
++    "textoverlay name=cast_osd_res halignment=left valignment=bottom "
++    "xpad=24 ypad=20 font-desc=\"Sans Bold 24\" color=4278255360 "
++    "shaded-background=false auto-resize=false wrap-mode=none ! "
++    "textoverlay name=cast_osd_fps halignment=right valignment=bottom "
++    "xpad=24 ypad=20 font-desc=\"Sans Bold 24\" color=4278255360 "
++    "shaded-background=false auto-resize=false wrap-mode=none ! ";
++
++typedef struct {
++    GstElement *res;
++    GstElement *fps;
++    guint64 frames;
++    gint64 last_us;
++    gint width;
++    gint height;
++} CastOsdStats;
++
++static gboolean cast_osd_enabled(void) {
++    const gchar *value = g_getenv("CAST_OSD");
++    return value != NULL && value[0] != '\0' && g_strcmp0(value, "0") != 0;
++}
++
++static void cast_osd_configure(GstElement *overlay, const gchar *halignment) {
++    gst_util_set_object_arg(G_OBJECT(overlay), "halignment", halignment);
++    gst_util_set_object_arg(G_OBJECT(overlay), "valignment", "bottom");
++    gst_util_set_object_arg(G_OBJECT(overlay), "shaded-background", "false");
++    gst_util_set_object_arg(G_OBJECT(overlay), "auto-resize", "false");
++    gst_util_set_object_arg(G_OBJECT(overlay), "wrap-mode", "none");
++    g_object_set(overlay,
++                 "xpad", 24,
++                 "ypad", 20,
++                 "font-desc", "Sans Bold 24",
++                 "color", (guint) CAST_OSD_COLOR,
++                 "text", "",
++                 NULL);
++}
++
++static void cast_osd_stats_free(gpointer data) {
++    CastOsdStats *stats = (CastOsdStats *) data;
++    if (!stats) {
++        return;
++    }
++    gst_object_unref(stats->res);
++    gst_object_unref(stats->fps);
++    g_free(stats);
++}
++
++static GstPadProbeReturn cast_osd_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
++    (void) info;
++    CastOsdStats *stats = (CastOsdStats *) user_data;
++    stats->frames++;
++
++    GstCaps *caps = gst_pad_get_current_caps(pad);
++    if (caps) {
++        GstStructure *structure = gst_caps_get_structure(caps, 0);
++        gint width = 0;
++        gint height = 0;
++        if (structure &&
++            gst_structure_get_int(structure, "width", &width) &&
++            gst_structure_get_int(structure, "height", &height) &&
++            width > 0 && height > 0 &&
++            (width != stats->width || height != stats->height)) {
++            stats->width = width;
++            stats->height = height;
++            gchar *text = g_strdup_printf("%d×%d", width, height);
++            g_object_set(stats->res, "text", text, NULL);
++            g_free(text);
++        }
++        gst_caps_unref(caps);
++    }
++
++    gint64 now = g_get_monotonic_time();
++    gint64 elapsed = now - stats->last_us;
++    if (elapsed >= CAST_OSD_UPDATE_US) {
++        gdouble fps = (gdouble) stats->frames * G_USEC_PER_SEC / (gdouble) elapsed;
++        gchar *text = g_strdup_printf("%.0f FPS", fps);
++        g_object_set(stats->fps, "text", text, NULL);
++        g_free(text);
++        stats->frames = 0;
++        stats->last_us = now;
++    }
++    return GST_PAD_PROBE_OK;
++}
++
++static void cast_osd_install(GstElement *root) {
++    if (!cast_osd_enabled() || !GST_IS_BIN(root)) {
++        return;
++    }
++    GstElement *res = gst_bin_get_by_name(GST_BIN(root), "cast_osd_res");
++    GstElement *fps = gst_bin_get_by_name(GST_BIN(root), "cast_osd_fps");
++    if (!res || !fps) {
++        if (res) {
++            gst_object_unref(res);
++        }
++        if (fps) {
++            gst_object_unref(fps);
++        }
++        return;
++    }
++    if (g_object_get_data(G_OBJECT(fps), "cast-osd-installed")) {
++        gst_object_unref(res);
++        gst_object_unref(fps);
++        return;
++    }
++    g_object_set_data(G_OBJECT(fps), "cast-osd-installed", GINT_TO_POINTER(1));
++    cast_osd_configure(res, "left");
++    cast_osd_configure(fps, "right");
++
++    CastOsdStats *stats = g_new0(CastOsdStats, 1);
++    stats->res = res;
++    stats->fps = fps;
++    stats->last_us = g_get_monotonic_time();
++    GstPad *pad = gst_element_get_static_pad(fps, "sink");
++    if (pad) {
++        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, cast_osd_probe, stats, cast_osd_stats_free);
++        gst_object_unref(pad);
++    } else {
++        cast_osd_stats_free(stats);
++    }
++}
++
+ static int output_gstreamer_init(void)
+ {
+ 	GstBus *bus;
+@@ -613,20 +853,45 @@ static int output_gstreamer_init(void)
+ 	if (video_sink != NULL) {
+ 		GstElement *sink = NULL;
+ 		Log_info("gstreamer", "Setting video sink to %s", video_sink);
+-		sink = gst_element_factory_make (video_sink, "sink");
+-		g_object_set (G_OBJECT (player_), "video-sink", sink, NULL);
++		if (cast_osd_enabled()) {
++			gchar *description = g_strdup_printf("%s%s name=cast_osd_hls_sink",
++							     cast_osd_launch_fragment, video_sink);
++			GError *error = NULL;
++			sink = gst_parse_bin_from_description(description, TRUE, &error);
++			if (error) {
++				Log_error("gstreamer", "Could not build overlay video sink: %s", error->message);
++				g_clear_error(&error);
++			}
++			g_free(description);
++		} else {
++			sink = gst_element_factory_make (video_sink, "sink");
++		}
++		if (sink == NULL) {
++			Log_error("gstreamer", "Couldn't create video sink '%s'", video_sink);
++		} else {
++			cast_osd_install(sink);
++			g_object_set (G_OBJECT (player_), "video-sink", sink, NULL);
++		}
+ 	}
+ 	if (video_pipe != NULL) {
+ 		GstElement *sink = NULL;
+ 		Log_info("gstreamer", "Setting video sink-pipeline to %s\n", video_pipe);
+-		sink = gst_parse_bin_from_description(video_pipe, TRUE, NULL);
++		if (cast_osd_enabled()) {
++			gchar *description = g_strdup_printf("%s%s", cast_osd_launch_fragment, video_pipe);
++			sink = gst_parse_bin_from_description(description, TRUE, NULL);
++			g_free(description);
++		} else {
++			sink = gst_parse_bin_from_description(video_pipe, TRUE, NULL);
++		}
+ 
+ 		if (sink == NULL) {
+ 			Log_error("gstreamer", "Could not create pipeline.");
+ 		} else {
++			cast_osd_install(sink);
+ 			g_object_set (G_OBJECT (player_), "video-sink", sink, NULL);
+ 		}
+ 	}
++	cast_osd_install(player_);
+ 
+ 	if (gst_element_set_state(player_, GST_STATE_READY) ==
+ 	    GST_STATE_CHANGE_FAILURE) {
+diff --git a/src/upnp_transport.c b/src/upnp_transport.c
+index 558ff5e..7c9f35c 100644
+--- a/src/upnp_transport.c
++++ b/src/upnp_transport.c
+@@ -506,6 +506,9 @@ static void change_transport_state(enum transport_state new_state) {
+ 			 transport_states[new_state])) {
+ 		return;  // no change.
+ 	}
++	/* local patch: machine-readable state line for cast-hub */
++	printf("CAST_STATE dlna %s\n", transport_states[new_state]);
++	fflush(stdout);
+ 	const char *available_actions = NULL;
+ 	switch (new_state) {
+ 	case TRANSPORT_STOPPED:

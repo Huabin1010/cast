@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=投屏中心
+Name[en]=Cast Center
+GenericName=Screen Casting Control Panel
+Comment=管理 AirPlay、DLNA 与 Miracast 投屏
+Comment[en]=Control AirPlay, DLNA and Miracast receivers
+Exec=cast-gui
+Icon=cast
+Terminal=false
+Categories=AudioVideo;Network;
+Keywords=cast;airplay;dlna;miracast;投屏;
+StartupNotify=true
+StartupWMClass=cast-gui
+X-GNOME-UsesNotifications=true

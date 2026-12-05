@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+bin/
+dist/
+
+# Packaging artefacts
+*.deb
+*.tar.gz
+*.zip
+*.AppImage
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,18 @@
+[package]
+name = "cast-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cast-gui"
+path = "src/main.rs"
+
+[dependencies]
+cast-core = { path = "../crates/cast-core" }
+futures = "0.3"
+gpui-kit = "=0.12.0"
+ksni = { version = "0.3.8", features = ["ayatana", "blocking"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.12.0", features = ["test-support"] }

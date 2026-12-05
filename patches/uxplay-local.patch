@@ -1,0 +1,296 @@
+diff --git a/lib/http_handlers.h b/lib/http_handlers.h
+index a19d2ad..cdbc9c8 100644
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -149,6 +149,24 @@ http_handler_rate(raop_conn_t *conn, http_request_t *request, http_response_t *r
+     raop->callbacks.on_video_rate(raop->callbacks.cls, rate_value);
+ }
+ 
++/* local patch: POST /volume?volume=<0.0..1.0>  (AirPlay video volume, linear) */
++static void
++http_handler_volume(raop_conn_t *conn, http_request_t *request, http_response_t *response,
++                    char **response_data, int *response_datalen) {
++    raop_t *raop = conn->raop;
++    const char *url = http_request_get_url(request);
++    const char *eq = strstr(url, "volume=");
++    if (!eq || !raop->callbacks.audio_set_volume) {
++        return;
++    }
++    double v = strtod(eq + strlen("volume="), NULL);
++    v = (v < 0.0) ? 0.0 : (v > 1.0 ? 1.0 : v);
++    /* convert to the AirPlay dB scale used by SET_PARAMETER: -144 = mute, -30..0 */
++    float db = (v <= 0.0) ? -144.0f : (float) (-30.0 * (1.0 - v));
++    logger_log(raop->logger, LOGGER_INFO, "client HTTP request volume=%.3f (%.1f dB)", v, db);
++    raop->callbacks.audio_set_volume(raop->callbacks.cls, db);
++}
++
+ static void
+ http_handler_stop(raop_conn_t *conn, http_request_t *request, http_response_t *response,
+                   char **response_data, int *response_datalen) {
+diff --git a/lib/raop.c b/lib/raop.c
+index d7055f7..c4cd23d 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -460,6 +460,8 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
+                 handler = &http_handler_rate;
+             } else if (!strcmp(url, "/stop")) {
+                 handler = &http_handler_stop;
++            } else if (!strncmp(url, "/volume?", strlen("/volume?"))) {
++                handler = &http_handler_volume;
+             } else if (!strcmp(url, "/action")) {
+                 handler = &http_handler_action;
+             } else if (!strcmp(url, "/fp-setup2")) {
+diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
+index b6c1f1c..fee6851 100644
+--- a/renderers/video_renderer.c
++++ b/renderers/video_renderer.c
+@@ -195,8 +195,158 @@ static const char jpeg_caps[]="image/jpeg";
+ static const char h264_caps[]="video/x-h264,stream-format=(string)byte-stream,alignment=(string)au";
+ static const char h265_caps[]="video/x-h265,stream-format=(string)byte-stream,alignment=(string)au";
+ 
++/* Local patch: debug overlay showing resolution (bottom-left) and frame rate
++ * (bottom-right) in green, matching the MSI Afterburner style OSD. */
++#define CAST_OSD_COLOR 0xff00ff00u
++#define CAST_OSD_UPDATE_US 500000
++
++static const char cast_osd_launch_fragment[] =
++    "videoconvert ! "
++    "textoverlay name=cast_osd_res halignment=left valignment=bottom "
++    "xpad=24 ypad=20 font-desc=\"Sans Bold 24\" color=4278255360 "
++    "shaded-background=false auto-resize=false wrap-mode=none ! "
++    "textoverlay name=cast_osd_fps halignment=right valignment=bottom "
++    "xpad=24 ypad=20 font-desc=\"Sans Bold 24\" color=4278255360 "
++    "shaded-background=false auto-resize=false wrap-mode=none ! ";
++
++typedef struct {
++    GstElement *res;
++    GstElement *fps;
++    guint64 frames;
++    gint64 last_us;
++    gint width;
++    gint height;
++} CastOsdStats;
++
++static gboolean cast_osd_enabled(void) {
++    const gchar *value = g_getenv("CAST_OSD");
++    return value != NULL && value[0] != '\0' && g_strcmp0(value, "0") != 0;
++}
++
++static void cast_osd_configure(GstElement *overlay, const gchar *halignment) {
++    gst_util_set_object_arg(G_OBJECT(overlay), "halignment", halignment);
++    gst_util_set_object_arg(G_OBJECT(overlay), "valignment", "bottom");
++    gst_util_set_object_arg(G_OBJECT(overlay), "shaded-background", "false");
++    gst_util_set_object_arg(G_OBJECT(overlay), "auto-resize", "false");
++    gst_util_set_object_arg(G_OBJECT(overlay), "wrap-mode", "none");
++    g_object_set(overlay,
++                 "xpad", 24,
++                 "ypad", 20,
++                 "font-desc", "Sans Bold 24",
++                 "color", (guint) CAST_OSD_COLOR,
++                 "text", "",
++                 NULL);
++}
++
++static void cast_osd_stats_free(gpointer data) {
++    CastOsdStats *stats = (CastOsdStats *) data;
++    if (!stats) {
++        return;
++    }
++    gst_object_unref(stats->res);
++    gst_object_unref(stats->fps);
++    g_free(stats);
++}
++
++static GstPadProbeReturn cast_osd_probe(GstPad *pad, GstPadProbeInfo *info, gpointer user_data) {
++    (void) info;
++    CastOsdStats *stats = (CastOsdStats *) user_data;
++    stats->frames++;
++
++    GstCaps *caps = gst_pad_get_current_caps(pad);
++    if (caps) {
++        GstStructure *structure = gst_caps_get_structure(caps, 0);
++        gint width = 0;
++        gint height = 0;
++        if (structure &&
++            gst_structure_get_int(structure, "width", &width) &&
++            gst_structure_get_int(structure, "height", &height) &&
++            width > 0 && height > 0 &&
++            (width != stats->width || height != stats->height)) {
++            stats->width = width;
++            stats->height = height;
++            gchar *text = g_strdup_printf("%d×%d", width, height);
++            g_object_set(stats->res, "text", text, NULL);
++            g_free(text);
++        }
++        gst_caps_unref(caps);
++    }
++
++    gint64 now = g_get_monotonic_time();
++    gint64 elapsed = now - stats->last_us;
++    if (elapsed >= CAST_OSD_UPDATE_US) {
++        gdouble fps = (gdouble) stats->frames * G_USEC_PER_SEC / (gdouble) elapsed;
++        gchar *text = g_strdup_printf("%.0f FPS", fps);
++        g_object_set(stats->fps, "text", text, NULL);
++        g_free(text);
++        stats->frames = 0;
++        stats->last_us = now;
++    }
++    return GST_PAD_PROBE_OK;
++}
++
++static void cast_osd_install(GstElement *root) {
++    if (!cast_osd_enabled() || !GST_IS_BIN(root)) {
++        return;
++    }
++    GstElement *res = gst_bin_get_by_name(GST_BIN(root), "cast_osd_res");
++    GstElement *fps = gst_bin_get_by_name(GST_BIN(root), "cast_osd_fps");
++    if (!res || !fps) {
++        if (res) {
++            gst_object_unref(res);
++        }
++        if (fps) {
++            gst_object_unref(fps);
++        }
++        return;
++    }
++    if (g_object_get_data(G_OBJECT(fps), "cast-osd-installed")) {
++        gst_object_unref(res);
++        gst_object_unref(fps);
++        return;
++    }
++    g_object_set_data(G_OBJECT(fps), "cast-osd-installed", GINT_TO_POINTER(1));
++    cast_osd_configure(res, "left");
++    cast_osd_configure(fps, "right");
++
++    CastOsdStats *stats = g_new0(CastOsdStats, 1);
++    stats->res = res;
++    stats->fps = fps;
++    stats->last_us = g_get_monotonic_time();
++    GstPad *pad = gst_element_get_static_pad(fps, "sink");
++    if (pad) {
++        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, cast_osd_probe, stats, cast_osd_stats_free);
++        gst_object_unref(pad);
++    } else {
++        cast_osd_stats_free(stats);
++    }
++}
++
+ GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
+     /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
++    if (cast_osd_enabled()) {
++        gchar *options = g_strdup(videosink_options);
++        gchar *bang = strchr(options, '!');
++        if (bang) {
++            *bang = '\0';
++        }
++        GString *description = g_string_new(cast_osd_launch_fragment);
++        g_string_append(description, videosink);
++        g_string_append(description, " name=cast_osd_hls_sink ");
++        g_string_append(description, options);
++        GError *error = NULL;
++        GstElement *bin = gst_parse_bin_from_description(description->str, TRUE, &error);
++        if (error) {
++            g_print("cast osd: failed to build playbin videosink: %s\n", error->message);
++            g_clear_error(&error);
++        }
++        g_string_free(description, TRUE);
++        g_free(options);
++        if (bin) {
++            cast_osd_install(bin);
++            return bin;
++        }
++    }
+     GstElement *video_sink = gst_element_factory_make(videosink, "videosink");
+     if (!video_sink) {
+         return NULL;
+@@ -342,7 +492,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+             g_assert(renderer_type[i]->pipeline);
+             renderer_type[i]->codec = hls;
+             /* if we are not using an autovideosink, build a videosink based on the string "videosink" */
+-            if (!auto_videosink) { 
++            if (!auto_videosink || (hls_video && cast_osd_enabled())) { 
+                 GstElement *playbin_videosink = make_video_sink(videosink, videosink_options);  
+                 if (!playbin_videosink) {
+                     logger_log(logger, LOGGER_ERR, "video_renderer_init: failed to create playbin_videosink");
+@@ -396,6 +546,9 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+                 if (jpeg_pipeline) {
+                     g_string_append(launch, " imagefreeze allow-replace=TRUE ! textoverlay name=metadata_overlay ! ");
+                 }
++                if (cast_osd_enabled()) {
++                    g_string_append(launch, cast_osd_launch_fragment);
++                }
+                 g_string_append(launch, videosink);
+                 g_string_append(launch, " name=");
+                 g_string_append(launch, videosink);
+@@ -478,6 +631,7 @@ void video_renderer_init(logger_t *render_logger, const char *server_name, video
+             }
+         }
+ #endif
++        cast_osd_install(renderer_type[i]->pipeline);
+         renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);
+         gst_bus_set_sync_handler(renderer_type[i]->bus, window_handle_bus_sync_handler, NULL, NULL);
+         gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
+@@ -1038,6 +1192,12 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
+                             if ((strcmp (key, "F11") == 0) || (alt_keypress && strcmp (key, "Return") == 0)) {
+                                 fullscreen = !(fullscreen);
+                                 set_fullscreen(renderer->gst_window, &fullscreen);
++                            } else if (strcmp (key, "Escape") == 0) {
++                                /* local patch: Esc leaves full-screen (window mode); F11 goes back */
++                                if (fullscreen) {
++                                    fullscreen = false;
++                                    set_fullscreen(renderer->gst_window, &fullscreen);
++                                }
+                             } else if (strcmp (key, "Alt_L") == 0) {
+                                 alt_keypress = true;
+                             }
+diff --git a/renderers/x_display_fix.h b/renderers/x_display_fix.h
+index 26b3192..cda9885 100644
+--- a/renderers/x_display_fix.h
++++ b/renderers/x_display_fix.h
+@@ -80,7 +80,12 @@ static Window enum_windows(const char * str, Display * display, Window window) {
+     char* name = NULL;
+     XFetchName(display, window, &name);
+     if (name) {
+-        if (strcmp(str, name) == 0) {
++        /* local patch: xvimagesink titles the window "<media title> : <app name>"
++           when the stream (e.g. AirPlay video from an app) carries a title tag */
++        size_t nlen = strlen(name), slen = strlen(str);
++        if (strcmp(str, name) == 0 ||
++            (nlen > slen + 3 && strcmp(name + nlen - slen, str) == 0 &&
++             strncmp(name + nlen - slen - 3, " : ", 3) == 0)) {
+             XFree(name);
+             return window;
+         }
+diff --git a/uxplay.cpp b/uxplay.cpp
+index 38dd417..4d9fafe 100644
+--- a/uxplay.cpp
++++ b/uxplay.cpp
+@@ -2588,6 +2588,9 @@ static int start_dnssd(std::vector<char> hw_addr, std::string name) {
+     /* needed for HLS video support */
+     dnssd_set_airplay_features(dnssd, 0, (int) hls_support);
+     dnssd_set_airplay_features(dnssd, 4, (int) hls_support);
++    /* local patch: advertise "volume control supported for videos" so the
++     * iPhone volume buttons/slider adjust HLS (app AirPlay video) volume */
++    dnssd_set_airplay_features(dnssd, 3, (int) hls_support);
+     // not sure about this one (bit 8, screen rotation supported):
+     //dnssd_set_airplay_features(dnssd, 8, (int) hls_support);
+     
+@@ -2750,6 +2753,9 @@ extern "C" void export_dacp(void *cls, const char *active_remote, const char *da
+ extern "C" void conn_init (void *cls) {
+     open_connections++;
+     LOGD("Open connections: %i", open_connections);
++    /* local patch: machine-readable state line for cast-hub */
++    printf("CAST_STATE airplay connections=%d\n", open_connections);
++    fflush(stdout);
+     //video_renderer_update_background(1);
+ }
+ 
+@@ -2757,6 +2763,8 @@ extern "C" void conn_destroy (void *cls) {
+     //video_renderer_update_background(-1);
+     open_connections--;
+     LOGD("Open connections: %i", open_connections);
++    printf("CAST_STATE airplay connections=%d\n", open_connections);
++    fflush(stdout);
+     if (open_connections == 0) {
+         remote_clock_offset = 0;
+         if (use_audio) {

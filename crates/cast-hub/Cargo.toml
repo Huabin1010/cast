@@ -1,0 +1,21 @@
+[package]
+name = "cast-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cast-hub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cast-core = { path = "../cast-core" }
+gstreamer = "0.25.4"
+gstreamer-video = "0.25"
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+x11 = { version = "2.21", features = ["xlib"] }

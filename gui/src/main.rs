@@ -1,0 +1,3353 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cast_core::config::{self, Config};
+use cast_core::ipc::{self, ReceiverStatus, Status};
+use cast_core::netmode;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::motion::{Transition, transition};
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::description_list::DescriptionList;
+use gpui_kit::component::group_box::GroupBox;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    Disableable as _, Icon, IconName, Sizable as _, Size, TitleBar, WindowExt as _,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, RenderImage,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
+    WindowDecorations, WindowOptions, div, img, prelude::FluentBuilder as _, px, rgb,
+};
+
+mod single_instance;
+mod tray;
+mod tray_icon;
+
+use single_instance::Launch;
+use tray::{TrayAction, TrayBridge, TrayReceiver, TraySnapshot, TrayState};
+
+const APP_ID: &str = "cast-gui";
+const APP_NAME: &str = "投屏中心";
+
+const BG: u32 = 0xf4f6fa;
+const CARD: u32 = 0xffffff;
+const BORDER: u32 = 0xe3e7ef;
+const TEXT: u32 = 0x1f2430;
+const MUTED: u32 = 0x77808f;
+const GREEN: u32 = 0x2f9e6b;
+const GREEN_SOFT: u32 = 0xe7f6ee;
+const RED: u32 = 0xc24545;
+const RED_SOFT: u32 = 0xfbeaea;
+const BLUE: u32 = 0x3b6fd4;
+const BLUE_SOFT: u32 = 0xecf2ff;
+
+fn main() {
+    let instance = match Launch::acquire() {
+        Launch::Primary(instance) => Some(instance),
+        Launch::Forwarded => return,
+        Launch::Standalone => None,
+    };
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_app_identity(APP_ID, APP_NAME);
+            let options = WindowOptions {
+                app_id: Some(APP_ID.to_string()),
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: gpui_kit::size(px(1120.), px(820.)),
+                })),
+                window_min_size: Some(gpui_kit::size(px(820.), px(560.))),
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: Some(gpui_kit::TitlebarOptions {
+                    title: Some(APP_NAME.into()),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let hub: Arc<dyn HubApi> = Arc::new(RealHub::new(ipc::hub_socket_path()));
+                let net: Arc<dyn NetmodeApi> = Arc::new(RealNetmode);
+                cx.new(|cx| CastApp::new(window, cx, hub, net, true))
+            })
+            .expect("打开投屏中心窗口失败");
+
+            if let Some(instance) = instance {
+                let (show_tx, mut show_rx) = futures::channel::mpsc::unbounded();
+                instance.listen(move || {
+                    let _ = show_tx.unbounded_send(());
+                });
+                cx.spawn(async move |cx| {
+                    while show_rx.recv().await.is_ok() {
+                        cx.update(|cx| {
+                            cx.activate(true);
+                            for window in cx.windows() {
+                                let _ = window.update(cx, |_, window, _| window.activate_window());
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+        });
+}
+
+pub trait HubApi: Send + Sync {
+    fn status(&self) -> Result<Status, String>;
+    fn logs(&self, n: usize) -> Result<Vec<String>, String>;
+    fn command(&self, line: &str) -> Result<(), String>;
+}
+
+pub trait NetmodeApi: Send + Sync {
+    fn current(&self) -> netmode::Status;
+    fn switch(&self, mode: &str) -> Result<String, String>;
+    fn path(&self) -> String;
+}
+
+pub struct RealHub {
+    socket: PathBuf,
+}
+
+impl RealHub {
+    pub fn new(socket: PathBuf) -> Self {
+        Self { socket }
+    }
+}
+
+impl HubApi for RealHub {
+    fn status(&self) -> Result<Status, String> {
+        ipc::status_json(&self.socket)
+    }
+
+    fn logs(&self, n: usize) -> Result<Vec<String>, String> {
+        ipc::logs(&self.socket, n)
+    }
+
+    fn command(&self, line: &str) -> Result<(), String> {
+        ipc::command(&self.socket, line)
+    }
+}
+
+fn start_cast_hub() -> Result<(), String> {
+    let user_unit = Command::new("systemctl")
+        .args(["--user", "enable", "--now", "cast-hub.service"])
+        .status();
+    if let Ok(status) = user_unit
+        && status.success()
+    {
+        return Ok(());
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/cast-hub.log");
+    let mut cmd = Command::new("setsid");
+    cmd.arg("cast-hub").arg("run");
+    if let Ok(log) = log {
+        let err = log.try_clone();
+        cmd.stdout(log);
+        if let Ok(err) = err {
+            cmd.stderr(err);
+        }
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("启动 cast-hub 失败: {err}"))
+}
+
+fn wait_for_hub(hub: &Arc<dyn HubApi>, attempts: u32) -> Result<Status, String> {
+    let mut last = "cast-hub 未响应".to_string();
+    for _ in 0..attempts {
+        match hub.status() {
+            Ok(status) => return Ok(status),
+            Err(err) => last = err,
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!("投屏服务启动失败：{last}"))
+}
+
+pub struct RealNetmode;
+
+impl NetmodeApi for RealNetmode {
+    fn current(&self) -> netmode::Status {
+        netmode::current()
+    }
+
+    fn switch(&self, mode: &str) -> Result<String, String> {
+        let path = netmode_binary();
+        let output = Command::new("pkexec")
+            .arg(&path)
+            .arg(mode)
+            .output()
+            .map_err(|err| format!("无法执行 pkexec: {err}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if output.status.success() {
+            if stdout.is_empty() {
+                Ok("切换完成".into())
+            } else {
+                Ok(stdout)
+            }
+        } else if output.status.code() == Some(126) {
+            Err("已取消授权".into())
+        } else if !stderr.is_empty() {
+            Err(stderr)
+        } else if !stdout.is_empty() {
+            Err(stdout)
+        } else {
+            Err(format!("切换失败，退出码 {:?}", output.status.code()))
+        }
+    }
+
+    fn path(&self) -> String {
+        netmode_binary()
+    }
+}
+
+fn netmode_binary() -> String {
+    if let Ok(path) = std::env::var("CAST_NETMODE")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            let candidate = Path::new(dir).join("cast-netmode");
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join("cast-netmode");
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
+    for candidate in ["/usr/local/bin/cast-netmode", "/usr/bin/cast-netmode"] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "cast-netmode".into()
+}
+
+struct ReceiverCard {
+    id: &'static str,
+    tag: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    accent: u32,
+}
+
+const RECEIVERS: [ReceiverCard; 3] = [
+    ReceiverCard {
+        id: "receiver-airplay",
+        tag: config::AIRPLAY,
+        title: "AirPlay",
+        hint: "iPhone / iPad / Mac 镜像与投音频",
+        accent: 0x3b6fd4,
+    },
+    ReceiverCard {
+        id: "receiver-dlna",
+        tag: config::DLNA,
+        title: "DLNA",
+        hint: "安卓、Windows 与影音 App 推送",
+        accent: 0x2f9e6b,
+    },
+    ReceiverCard {
+        id: "receiver-miracast",
+        tag: config::MIRACAST,
+        title: "Miracast",
+        hint: "Wi-Fi 直连投屏，需要 cast-p2pd",
+        accent: 0xa266d8,
+    },
+];
+
+const SIDEBAR_WIDTH: f32 = 224.;
+const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.;
+const SIDEBAR_ANIMATION_MS: u64 = 220;
+const RECEIVER_LOADING_MS: u64 = 400;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Receivers,
+    Network,
+    Settings,
+    Logs,
+}
+
+impl Page {
+    const ALL: [Page; 5] = [
+        Page::Home,
+        Page::Receivers,
+        Page::Network,
+        Page::Settings,
+        Page::Logs,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Page::Home => "home",
+            Page::Receivers => "receivers",
+            Page::Network => "network",
+            Page::Settings => "settings",
+            Page::Logs => "logs",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Home => "首页",
+            Page::Receivers => "接收端",
+            Page::Network => "网络模式",
+            Page::Settings => "接收设置",
+            Page::Logs => "运行日志",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Page::Home => "常用开关与设备状态一览，更多功能请使用左侧菜单",
+            Page::Receivers => "管理接收服务与投屏窗口模式",
+            Page::Network => "在 Wi-Fi 上网与 Miracast 投屏模式之间切换",
+            Page::Settings => "修改设备名称与 DLNA 端口",
+            Page::Logs => "查看 cast-hub 的运行日志",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Page::Home => IconName::LayoutDashboard,
+            Page::Receivers => IconName::Frame,
+            Page::Network => IconName::Network,
+            Page::Settings => IconName::Settings,
+            Page::Logs => IconName::SquareTerminal,
+        }
+    }
+}
+
+pub struct CastApp {
+    hub: Arc<dyn HubApi>,
+    net: Arc<dyn NetmodeApi>,
+    status: Option<Status>,
+    conn_error: Option<String>,
+    net_status: Option<netmode::Status>,
+    net_busy: bool,
+    service_busy: bool,
+    receiver_pending: [Option<bool>; RECEIVERS.len()],
+    logs: String,
+    auto_log: bool,
+    name_input: Entity<InputState>,
+    port_input: Entity<InputState>,
+    brand_icon: Option<Arc<RenderImage>>,
+    tray: Option<TrayBridge>,
+    page: Page,
+    sidebar_collapsed: bool,
+}
+
+struct CastToast;
+
+struct SidebarTooltip {
+    label: SharedString,
+}
+
+impl Render for SidebarTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI places tooltips at the pointer; keep the visible card clear of the
+        // collapsed sidebar so it always reads as a tooltip on the right.
+        div().pl(px(32.)).child(
+            div()
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(0x363d4b))
+                .bg(rgb(TEXT))
+                .text_color(rgb(CARD))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(self.label.clone()),
+        )
+    }
+}
+
+impl CastApp {
+    fn push_toast(&self, note: Notification, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification(note.id::<CastToast>(), cx);
+    }
+
+    fn toast_info(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(Notification::info(message), window, cx);
+    }
+
+    fn toast_success(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(Notification::success(message), window, cx);
+    }
+
+    fn toast_warning(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(Notification::warning(message), window, cx);
+    }
+
+    fn toast_error(
+        &self,
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_toast(Notification::error(message), window, cx);
+    }
+
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        hub: Arc<dyn HubApi>,
+        net: Arc<dyn NetmodeApi>,
+        start_tasks: bool,
+    ) -> Self {
+        let cfg = Config::load().unwrap_or_default();
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如: 客厅电视")
+                .default_value(cfg.name.clone())
+        });
+        let port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("49494")
+                .default_value(cfg.dlna_port.to_string())
+        });
+        let brand_icon = cx
+            .svg_renderer()
+            .render_single_frame(include_bytes!("../../assets/cast.svg"), 2.0)
+            .ok();
+        let mut app = Self {
+            hub,
+            net,
+            status: None,
+            conn_error: None,
+            net_status: None,
+            net_busy: false,
+            service_busy: false,
+            receiver_pending: [None; RECEIVERS.len()],
+            logs: String::new(),
+            auto_log: true,
+            name_input,
+            port_input,
+            brand_icon,
+            tray: if start_tasks {
+                TrayBridge::start()
+            } else {
+                None
+            },
+            page: Page::Home,
+            sidebar_collapsed: false,
+        };
+        if start_tasks {
+            app.sync_tray();
+            app.start_polling(window, cx);
+            app.start_tray_actions(window, cx);
+            app.auto_start_service(window, cx);
+        }
+        app
+    }
+
+    fn start_polling(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let hub = hub.clone();
+                let (status, logs) = cx
+                    .background_spawn(async move { (hub.status(), hub.logs(300)) })
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.apply_status(status, window, cx);
+                    if this.auto_log
+                        && let Ok(lines) = logs
+                    {
+                        this.logs = lines.join("\n");
+                    }
+                    cx.notify();
+                })
+                .ok();
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+
+        let net = self.net.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let net = net.clone();
+                let status = cx.background_spawn(async move { net.current() }).await;
+                this.update_in(cx, |this, _, cx| {
+                    this.net_status = Some(status);
+                    this.sync_tray();
+                    cx.notify();
+                })
+                .ok();
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn start_tray_actions(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.tray.is_none() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let action = match this.read_with(cx, |this, _| {
+                    this.tray.as_ref().and_then(TrayBridge::try_recv)
+                }) {
+                    Ok(action) => action,
+                    Err(_) => break,
+                };
+                if let Some(action) = action {
+                    let updated = this.update_in(cx, |this, window, cx| {
+                        this.handle_tray_action(action, window, cx);
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn handle_tray_action(
+        &mut self,
+        action: TrayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            TrayAction::Show => {
+                window.activate_window();
+                cx.activate(true);
+            }
+            TrayAction::Quit => cx.quit(),
+            TrayAction::Refresh => self.refresh_status(window, cx),
+            TrayAction::StartService => self.start_service(window, cx),
+            TrayAction::ToggleReceiver(tag, enabled) => {
+                self.set_receiver(tag, enabled, window, cx);
+            }
+            TrayAction::SetAll(enabled) => {
+                let verb = if enabled { "enable" } else { "disable" };
+                let lines = RECEIVERS
+                    .iter()
+                    .map(|card| format!("{verb} {}", card.tag))
+                    .collect();
+                let message = if enabled {
+                    "已启用全部接收端"
+                } else {
+                    "已关闭全部接收端"
+                };
+                self.run_commands(lines, Some(message.into()), window, cx);
+            }
+        }
+    }
+
+    fn refresh_status(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        let net = self.net.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (status, logs, net) = cx
+                .background_spawn(async move { (hub.status(), hub.logs(300), net.current()) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.apply_status(status, window, cx);
+                if let Ok(lines) = logs {
+                    this.logs = lines.join("\n");
+                }
+                this.net_status = Some(net);
+                this.sync_tray();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn sync_tray(&self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let (summary, detail) = self.status_summary();
+        let state = if self.status.is_some() {
+            if self
+                .status
+                .as_ref()
+                .map(|status| !status.owner.is_empty())
+                .unwrap_or(false)
+            {
+                TrayState::Casting
+            } else {
+                TrayState::Idle
+            }
+        } else if self.conn_error.is_some() {
+            TrayState::Error
+        } else {
+            TrayState::Connecting
+        };
+        let owner = self
+            .status
+            .as_ref()
+            .map(|status| owner_label(&status.owner).to_string())
+            .unwrap_or_default();
+        let device = self
+            .status
+            .as_ref()
+            .map(|status| status.config.name.clone())
+            .unwrap_or_default();
+        let network = self
+            .net_status
+            .as_ref()
+            .map(|status| {
+                let mode = status.display_text();
+                let mode = mode.lines().next().unwrap_or_default().trim();
+                format!("{} · {mode}", network_title(Some(status)))
+            })
+            .unwrap_or_default();
+        let receivers = RECEIVERS
+            .iter()
+            .map(|card| {
+                let receiver = self.receiver(card.tag);
+                TrayReceiver {
+                    tag: card.tag,
+                    title: card.title,
+                    enabled: receiver.map(|receiver| receiver.enabled).unwrap_or(false),
+                    owner: receiver.map(|receiver| receiver.owner).unwrap_or(false),
+                    state: state_text(receiver),
+                }
+            })
+            .collect();
+        tray.update(TraySnapshot {
+            state,
+            summary: summary.to_string(),
+            detail,
+            device,
+            owner,
+            network,
+            receivers,
+        });
+    }
+
+    fn apply_status(
+        &mut self,
+        result: Result<Status, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(status) => {
+                self.conn_error = None;
+                if !self.name_input.read(cx).focus_handle(cx).is_focused(window) {
+                    let value = status.config.name.clone();
+                    if self.name_input.read(cx).value().as_ref() != value {
+                        self.name_input.update(cx, |state, cx| {
+                            state.set_value(value, window, cx);
+                        });
+                    }
+                }
+                if !self.port_input.read(cx).focus_handle(cx).is_focused(window) {
+                    let value = status.config.dlna_port.to_string();
+                    if self.port_input.read(cx).value().as_ref() != value {
+                        self.port_input.update(cx, |state, cx| {
+                            state.set_value(value, window, cx);
+                        });
+                    }
+                }
+                self.status = Some(status);
+            }
+            Err(err) => {
+                self.conn_error = Some(err);
+                self.status = None;
+            }
+        }
+        self.sync_tray();
+    }
+
+    fn run_commands(
+        &mut self,
+        lines: Vec<String>,
+        success_message: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_commands_with(lines, success_message, None, window, cx);
+    }
+
+    fn run_commands_with(
+        &mut self,
+        lines: Vec<String>,
+        success_message: Option<String>,
+        receiver: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if lines.is_empty() {
+            return;
+        }
+        let hub = self.hub.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let started = Instant::now();
+            let mut first_error = None;
+            for line in lines {
+                let hub = hub.clone();
+                if let Err(err) = cx.background_spawn(async move { hub.command(&line) }).await {
+                    first_error = Some(err);
+                    break;
+                }
+            }
+            let hub = hub.clone();
+            let status = cx.background_spawn(async move { hub.status() }).await;
+            if receiver.is_some() {
+                let minimum = Duration::from_millis(RECEIVER_LOADING_MS);
+                let elapsed = started.elapsed();
+                if elapsed < minimum {
+                    cx.background_executor().timer(minimum - elapsed).await;
+                }
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(tag) = receiver {
+                    this.set_receiver_pending(tag, None);
+                }
+                if let Some(err) = first_error {
+                    this.toast_error(err, window, cx);
+                } else if let Some(message) = success_message {
+                    this.toast_success(message, window, cx);
+                }
+                this.apply_status(status, window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_receiver(
+        &mut self,
+        tag: &'static str,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.receiver_pending(tag).is_some() {
+            return;
+        }
+        let verb = if enabled { "enable" } else { "disable" };
+        let label = match tag {
+            "airplay" => "AirPlay",
+            "dlna" => "DLNA",
+            "miracast" => "Miracast",
+            _ => tag,
+        };
+        let action = if enabled { "已启用" } else { "已关闭" };
+        self.set_receiver_pending(tag, Some(enabled));
+        cx.notify();
+        self.run_commands_with(
+            vec![format!("{verb} {tag}")],
+            Some(format!("{action} {label}")),
+            Some(tag),
+            window,
+            cx,
+        );
+    }
+
+    fn receiver_pending(&self, tag: &str) -> Option<bool> {
+        receiver_index(tag).and_then(|index| self.receiver_pending[index])
+    }
+
+    fn set_receiver_pending(&mut self, tag: &str, pending: Option<bool>) {
+        if let Some(index) = receiver_index(tag) {
+            self.receiver_pending[index] = pending;
+        }
+    }
+
+    fn window_mode(&self, tag: &str) -> config::WindowMode {
+        self.status
+            .as_ref()
+            .map(|status| status.config.window_mode(tag))
+            .unwrap_or_default()
+    }
+
+    fn set_default_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .status
+            .as_ref()
+            .map(|status| status.config.default_fullscreen)
+            == Some(on)
+        {
+            return;
+        }
+        self.run_commands(
+            vec![format!(
+                "set window-default {}",
+                if on { "fullscreen" } else { "window" }
+            )],
+            Some(if on {
+                "已开启默认全屏".into()
+            } else {
+                "已切换为默认窗口模式".into()
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn set_debug_overlay(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .status
+            .as_ref()
+            .map(|status| status.config.debug_overlay)
+            == Some(on)
+        {
+            return;
+        }
+        self.run_commands(
+            vec![format!("set overlay {}", if on { "on" } else { "off" })],
+            Some(if on {
+                "已显示分辨率与帧率".into()
+            } else {
+                "已关闭分辨率与帧率显示".into()
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn set_receiver_window_mode(
+        &mut self,
+        tag: &'static str,
+        mode: config::WindowMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.window_mode(tag) == mode {
+            return;
+        }
+        let label = config::tag_title(tag);
+        self.run_commands(
+            vec![format!("set window {tag} {}", mode.as_str())],
+            Some(format!("{label} 窗口模式已更新")),
+            window,
+            cx,
+        );
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value().trim().to_string();
+        let port_text = self.port_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.toast_warning("设备名不能为空", window, cx);
+            return;
+        }
+        if name.contains('\n') || name.contains('\r') {
+            self.toast_warning("设备名不能包含换行", window, cx);
+            return;
+        }
+        let port: u16 = match port_text.parse() {
+            Ok(port) if port > 0 => port,
+            _ => {
+                self.toast_warning("DLNA 端口必须在 1-65535 之间", window, cx);
+                return;
+            }
+        };
+        let mut lines = Vec::new();
+        let current = self.status.as_ref().map(|s| s.config.clone());
+        if current.as_ref().map(|c| c.name.as_str()) != Some(name.as_str()) {
+            lines.push(format!("set name {name}"));
+        }
+        if current.as_ref().map(|c| c.dlna_port) != Some(port) {
+            lines.push(format!("set dlna-port {port}"));
+        }
+        if lines.is_empty() {
+            self.toast_info("设置没有变化", window, cx);
+            return;
+        }
+        self.run_commands(lines, Some("设置已保存".into()), window, cx);
+    }
+
+    fn switch_network(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.net_busy {
+            return;
+        }
+        self.net_busy = true;
+        self.toast_info("正在切换网络模式…", window, cx);
+        let net = self.net.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { net.switch(mode) }).await;
+            let net = this
+                .read_with(cx, |this, _| this.net.clone())
+                .unwrap_or_else(|_| Arc::new(RealNetmode) as Arc<dyn NetmodeApi>);
+            let status = cx.background_spawn(async move { net.current() }).await;
+            this.update_in(cx, |this, window, cx| {
+                this.net_busy = false;
+                match result {
+                    Ok(message) => this.toast_success(message, window, cx),
+                    Err(err) => this.toast_error(err, window, cx),
+                }
+                this.net_status = Some(status);
+                this.sync_tray();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn refresh_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_spawn(async move { hub.logs(300) }).await;
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(lines) => this.logs = lines.join("\n"),
+                    Err(err) => this.toast_error(err, window, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn start_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.service_busy || self.connected() {
+            return;
+        }
+        self.service_busy = true;
+        self.toast_info("正在启动投屏接收服务（cast-hub）…", window, cx);
+        self.spawn_service_start(window, cx);
+    }
+
+    fn auto_start_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let probe = hub.clone();
+            let status = cx.background_spawn(async move { probe.status() }).await;
+            if status.is_ok() {
+                return;
+            }
+            let proceed = this
+                .update_in(cx, |this, window, cx| {
+                    if this.service_busy || this.connected() {
+                        return false;
+                    }
+                    this.service_busy = true;
+                    this.toast_info("投屏接收服务未运行，正在自动启动…", window, cx);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !proceed {
+                return;
+            }
+            let hub = hub.clone();
+            let result = cx
+                .background_spawn(
+                    async move { start_cast_hub().and_then(|()| wait_for_hub(&hub, 20)) },
+                )
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_service_start(result, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn spawn_service_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hub = self.hub.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { start_cast_hub().and_then(|()| wait_for_hub(&hub, 20)) },
+                )
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_service_start(result, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_service_start(
+        &mut self,
+        result: Result<Status, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.service_busy = false;
+        match result {
+            Ok(status) => {
+                self.apply_status(Ok(status), window, cx);
+                self.toast_success("投屏接收服务已启动", window, cx);
+            }
+            Err(err) => {
+                self.apply_status(Err(err.clone()), window, cx);
+                self.toast_error(err, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_config_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = config::path();
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let _ = std::fs::create_dir_all(&dir);
+        match Command::new("xdg-open").arg(&dir).spawn() {
+            Ok(_) => self.toast_success(format!("已打开 {}", dir.display()), window, cx),
+            Err(err) => self.toast_error(format!("打开配置目录失败: {err}"), window, cx),
+        }
+        cx.notify();
+    }
+
+    fn title_bar(&self) -> AnyElement {
+        TitleBar::new()
+            .bg(rgb(CARD))
+            .border_color(rgb(BORDER))
+            .on_close_window(|_, _, cx| cx.quit())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("投屏中心"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("AirPlay · DLNA · Miracast"),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target_width = if self.sidebar_collapsed {
+            px(SIDEBAR_COLLAPSED_WIDTH)
+        } else {
+            px(SIDEBAR_WIDTH)
+        };
+        let width = transition(
+            "sidebar-width",
+            target_width,
+            Transition::new(Duration::from_millis(SIDEBAR_ANIMATION_MS)),
+            window,
+            cx,
+        );
+        let reveal = ((width.as_f32() - SIDEBAR_COLLAPSED_WIDTH)
+            / (SIDEBAR_WIDTH - SIDEBAR_COLLAPSED_WIDTH))
+            .clamp(0., 1.);
+
+        let brand_icon = match self.brand_icon.clone() {
+            Some(icon) => img(icon).w(px(34.)).h(px(34.)).into_any_element(),
+            None => div()
+                .w(px(34.))
+                .h(px(34.))
+                .rounded(px(10.))
+                .bg(rgb(BLUE))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xffffff))
+                .child("投")
+                .into_any_element(),
+        };
+
+        let brand = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px(px(16.))
+            .h_full()
+            .child(
+                div()
+                    .id("sidebar-brand-icon")
+                    .test_support()
+                    .flex_shrink_0()
+                    .w(px(34.))
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(self.sidebar_collapsed, |this| {
+                        this.tooltip(|_window, cx| {
+                            cx.new(|_| SidebarTooltip {
+                                label: "投屏中心".into(),
+                            })
+                            .into()
+                        })
+                        .tooltip_show_delay(Duration::from_millis(250))
+                    })
+                    .child(brand_icon),
+            )
+            .child(
+                div()
+                    .id("sidebar-brand-text")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .h(px(34.))
+                    .gap(px(1.))
+                    .opacity(reveal)
+                    .child(
+                        div()
+                            .line_height(px(18.))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("投屏中心"),
+                    )
+                    .child(
+                        div()
+                            .line_height(px(13.))
+                            .text_size(px(10.))
+                            .text_color(rgb(MUTED))
+                            .child("Cast Hub"),
+                    ),
+            );
+
+        let toggle_icon = div()
+            .relative()
+            .w(px(18.))
+            .h(px(18.))
+            .child(
+                Icon::new(IconName::PanelLeftOpen)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .text_color(rgb(0x4b5563))
+                    .opacity(1. - reveal),
+            )
+            .child(
+                Icon::new(IconName::PanelLeftClose)
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .text_color(rgb(0x4b5563))
+                    .opacity(reveal),
+            );
+
+        let toggle_label = if reveal > 0.5 {
+            "收起菜单"
+        } else {
+            "展开菜单"
+        };
+        let toggle = div()
+            .id("sidebar-toggle")
+            .test_support()
+            .w(px(40. + reveal * (SIDEBAR_WIDTH - 24. - 40.)))
+            .h(px(40.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(rgb(0x4b5563))
+            .hover(|this| this.bg(rgb(0xf5f7fb)).text_color(rgb(TEXT)))
+            .when(self.sidebar_collapsed, |this| {
+                this.tooltip(|_window, cx| {
+                    cx.new(|_| SidebarTooltip {
+                        label: "展开菜单".into(),
+                    })
+                    .into()
+                })
+                .tooltip_show_delay(Duration::from_millis(250))
+            })
+            .child(
+                div()
+                    .w(px(40.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(toggle_icon),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(2.))
+                    .opacity(reveal)
+                    .child(toggle_label),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+
+        div()
+            .id("sidebar")
+            .test_support()
+            .flex_shrink_0()
+            .h_full()
+            .w(width)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(rgb(CARD))
+            .border_r_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(SIDEBAR_WIDTH))
+                    .h(px(64.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .items_center()
+                    .child(brand),
+            )
+            .child(
+                div()
+                    .id("sidebar-scroll")
+                    .w(px(SIDEBAR_WIDTH))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(
+                        Page::ALL
+                            .into_iter()
+                            .map(|page| self.nav_item(page, reveal, cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(SIDEBAR_WIDTH))
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .child(toggle),
+            )
+            .into_any_element()
+    }
+
+    fn nav_item(&self, page: Page, reveal: f32, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.page == page;
+        let fg = if active { BLUE } else { 0x4b5563 };
+        let icon = Icon::new(page.icon())
+            .w(px(18.))
+            .h(px(18.))
+            .text_color(rgb(fg));
+        let id = SharedString::from(format!("nav-{}", page.id()));
+        let width = px(40. + reveal * (SIDEBAR_WIDTH - 24. - 40.));
+
+        div()
+            .id(id)
+            .test_support()
+            .w(width)
+            .flex_shrink_0()
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(rgb(fg))
+            .when(active, |this| {
+                this.bg(rgb(BLUE_SOFT)).font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!active, |this| {
+                this.hover(|this| this.bg(rgb(0xf5f7fb)).text_color(rgb(TEXT)))
+            })
+            .when(self.sidebar_collapsed, |this| {
+                this.tooltip(move |_window, cx| {
+                    cx.new(|_| SidebarTooltip {
+                        label: page.title().into(),
+                    })
+                    .into()
+                })
+                .tooltip_show_delay(Duration::from_millis(250))
+            })
+            .child(
+                div()
+                    .w(px(40.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pl(px(2.))
+                    .opacity(reveal)
+                    .child(page.title()),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.page != page {
+                    this.page = page;
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn page_header(&self) -> AnyElement {
+        let (summary, _) = self.status_summary();
+        let connected = self.connected();
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(24.))
+            .pt(px(18.))
+            .pb(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(TEXT))
+                            .child(self.page.title()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(self.page.subtitle()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("pill")
+                    .test_support()
+                    .px_3()
+                    .py(px(5.))
+                    .rounded_full()
+                    .bg(rgb(if connected { GREEN_SOFT } else { RED_SOFT }))
+                    .text_size(px(12.))
+                    .text_color(rgb(if connected { GREEN } else { RED }))
+                    .child(summary),
+            )
+            .into_any_element()
+    }
+
+    fn status_card(&self) -> AnyElement {
+        let (summary, detail) = self.status_summary();
+        let connected = self.connected();
+        let enabled = RECEIVERS
+            .iter()
+            .filter(|card| {
+                self.receiver(card.tag)
+                    .map(|receiver| receiver.enabled)
+                    .unwrap_or(false)
+            })
+            .count();
+        let total = RECEIVERS.len();
+        let percent = enabled as f32 / total as f32 * 100.;
+        let device_name = self
+            .status
+            .as_ref()
+            .map(|s| s.config.name.clone())
+            .unwrap_or_else(|| "cast-hub 未运行".to_string());
+        let owner = self
+            .status
+            .as_ref()
+            .map(|s| owner_label(&s.owner).to_string())
+            .filter(|owner| !owner.is_empty())
+            .unwrap_or_else(|| "无".to_string());
+        let net_mode = self
+            .net_status
+            .as_ref()
+            .map(|status| status.mode.as_str())
+            .unwrap_or_default();
+        let status_tag = if self.service_busy {
+            Tag::info().child("正在启动")
+        } else if connected {
+            Tag::success().child("服务在线")
+        } else if self.conn_error.is_some() {
+            Tag::danger().child("服务未运行")
+        } else {
+            Tag::warning().child("正在连接")
+        };
+        let net_tag = match net_mode {
+            netmode::MODE_WIFI => Tag::info().child("Wi-Fi 上网"),
+            netmode::MODE_MIRACAST => Tag::success().child("Miracast 投屏"),
+            netmode::MODE_CONFLICT => Tag::danger().child("网络冲突"),
+            _ => Tag::secondary().child("检测中"),
+        };
+
+        GroupBox::new()
+            .id("home-status")
+            .title(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("运行状态"),
+                    )
+                    .child(status_tag),
+            )
+            .p_4()
+            .gap_2()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("status")
+                                    .test_support()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(summary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(detail.clone()),
+                            ),
+                    )
+                    .child(
+                        DescriptionList::horizontal()
+                            .columns(2)
+                            .bordered(false)
+                            .label_width(px(80.))
+                            .item("设备名称", device_name, 1)
+                            .item("投屏源", owner, 1)
+                            .item(
+                                "网络模式",
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(net_tag)
+                                    .into_any_element(),
+                                1,
+                            )
+                            .item("接收端", format!("{enabled}/{total} 已开启"), 1),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div().flex_1().child(
+                                    Progress::new("home-receivers-progress")
+                                        .value(percent)
+                                        .color(rgb(if enabled == total { GREEN } else { BLUE })),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("{enabled}/{total}")),
+                            ),
+                    )
+                    .when(self.conn_error.is_some(), |this| {
+                        this.child(
+                            Alert::error("home-hub-alert", detail).title("无法连接 cast-hub"),
+                        )
+                    })
+                    .when(net_mode == netmode::MODE_CONFLICT, |this| {
+                        this.child(
+                            Alert::warning(
+                                "home-net-alert",
+                                "当前无线网卡处于冲突状态，请到网络模式页处理",
+                            )
+                            .title("网络模式冲突"),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn quick_receivers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connected = self.connected();
+        let rows = RECEIVERS
+            .iter()
+            .map(|card| {
+                let receiver = self.receiver(card.tag);
+                let enabled = receiver.map(|r| r.enabled).unwrap_or(false);
+                let is_owner = receiver.map(|r| r.owner).unwrap_or(false);
+                let pending = self.receiver_pending(card.tag);
+                let checked = pending.unwrap_or(enabled);
+                let state_tag = if let Some(target) = pending {
+                    receiver_busy_chip(card.tag, target)
+                } else if !enabled {
+                    Tag::secondary().child("已关闭").into_any_element()
+                } else if is_owner {
+                    Tag::success().child("投屏中").into_any_element()
+                } else if receiver.map(|r| r.state == "suspended").unwrap_or(false) {
+                    Tag::warning().child("已暂停").into_any_element()
+                } else {
+                    Tag::info().child("待连接").into_any_element()
+                };
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(9.))
+                                    .h(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(card.accent)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(card.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(px(16.))
+                                            .text_color(rgb(MUTED))
+                                            .child(card.hint),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap_3().child(state_tag).child(
+                        receiver_toggle(
+                            card.id,
+                            checked,
+                            pending.is_some(),
+                            !connected,
+                            cx.listener(move |this, checked, window, cx| {
+                                this.set_receiver(card.tag, *checked, window, cx);
+                            }),
+                        ),
+                    ))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        GroupBox::new()
+            .id("home-receivers")
+            .title(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("接收端快捷开关"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("详细状态见「接收端」"),
+                    ),
+            )
+            .p_4()
+            .gap_2()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(div().flex().flex_col().gap_1().children(rows))
+            .into_any_element()
+    }
+
+    fn quick_network(&self, cx: &mut Context<Self>) -> AnyElement {
+        let net = self.net_status.clone();
+        let net_title = network_title(net.as_ref());
+        let net_detail = net
+            .as_ref()
+            .map(netmode::Status::display_text)
+            .unwrap_or_else(|| "等待 cast-netmode 状态".to_string());
+        let net_mode = net.as_ref().map(|s| s.mode.clone()).unwrap_or_default();
+        let net_available = net.is_some();
+        let net_tag = match net_mode.as_str() {
+            netmode::MODE_WIFI => Tag::info().child("Wi-Fi 上网"),
+            netmode::MODE_MIRACAST => Tag::success().child("Miracast 投屏"),
+            netmode::MODE_CONFLICT => Tag::danger().child("冲突"),
+            _ => Tag::secondary().child("检测中"),
+        };
+
+        GroupBox::new()
+            .id("home-network")
+            .title(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("网络模式"),
+                    )
+                    .child(net_tag),
+            )
+            .p_4()
+            .gap_2()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(net_title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(MUTED))
+                                    .child(net_detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .child(
+                                Button::new("netmode-wifi")
+                                    .secondary()
+                                    .compact()
+                                    .label("Wi-Fi")
+                                    .disabled(
+                                        !net_available
+                                            || self.net_busy
+                                            || net_mode == netmode::MODE_WIFI,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_network("wifi", window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("netmode-miracast")
+                                    .primary()
+                                    .compact()
+                                    .label("Miracast")
+                                    .disabled(
+                                        !net_available
+                                            || self.net_busy
+                                            || net_mode == netmode::MODE_MIRACAST,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_network("miracast", window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .footer("更多网络信息请打开左侧「网络模式」")
+            .into_any_element()
+    }
+
+    fn bottom_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px(px(24.))
+            .py(px(12.))
+            .bg(rgb(CARD))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED))
+                    .child("设备设置、运行日志等更多功能在左侧菜单中"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(
+                        Button::new("start-service")
+                            .primary()
+                            .label(if self.service_busy {
+                                "正在启动…"
+                            } else if self.connected() {
+                                "服务已运行"
+                            } else {
+                                "启动投屏服务"
+                            })
+                            .disabled(self.service_busy || self.connected())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_service(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-config")
+                            .secondary()
+                            .label("配置目录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_config_dir(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("quit")
+                            .secondary()
+                            .label("退出")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.quit();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn receiver_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connected = self.connected();
+        let mut cards = Vec::new();
+        for card in RECEIVERS {
+            let receiver = self.receiver(card.tag);
+            let enabled = receiver.map(|r| r.enabled).unwrap_or(false);
+            let is_owner = receiver.map(|r| r.owner).unwrap_or(false);
+            let pending = self.receiver_pending(card.tag);
+            let checked = pending.unwrap_or(enabled);
+            let (fg, soft) = state_color(receiver);
+            cards.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .flex_1()
+                    .p_4()
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(9.))
+                                            .h(px(9.))
+                                            .rounded_full()
+                                            .bg(rgb(card.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child(card.title),
+                                    ),
+                            )
+                            .child(receiver_toggle(
+                                card.id,
+                                checked,
+                                pending.is_some(),
+                                !connected,
+                                cx.listener(move |this, checked, window, cx| {
+                                    this.set_receiver(card.tag, *checked, window, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(rgb(MUTED))
+                            .child(card.hint),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(pending, |this, target| {
+                                this.child(receiver_busy_chip(card.tag, target))
+                            })
+                            .when(pending.is_none(), |this| {
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(soft))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(fg))
+                                        .child(state_text(receiver)),
+                                )
+                            })
+                            .when(is_owner && pending.is_none(), |this| {
+                                this.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(GREEN))
+                                        .child("← 当前投屏"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        div().flex().gap_3().children(cards).into_any_element()
+    }
+
+    fn window_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connected = self.connected();
+        let cfg = self.status.as_ref().map(|status| &status.config);
+        let default_fullscreen = cfg.map(|cfg| cfg.default_fullscreen).unwrap_or(false);
+        let default_detail = if default_fullscreen {
+            "跟随全局的接收端将直接全屏打开"
+        } else {
+            "跟随全局的接收端将以窗口模式打开"
+        };
+        let default_tag = if default_fullscreen {
+            Tag::success().child("全屏")
+        } else {
+            Tag::secondary().child("窗口")
+        };
+
+        let mut rows = Vec::new();
+        for card in RECEIVERS {
+            let mode = self.window_mode(card.tag);
+            let resolved = cfg.map(|cfg| cfg.fullscreen_for(card.tag)).unwrap_or(false);
+            let hint = match mode {
+                config::WindowMode::Follow => format!(
+                    "跟随全局（当前：{}）",
+                    if resolved { "全屏" } else { "窗口" }
+                ),
+                config::WindowMode::Fullscreen => "固定全屏打开".to_string(),
+                config::WindowMode::Window => "固定窗口模式".to_string(),
+            };
+            let mut buttons = Vec::new();
+            for (choice, label, id) in [
+                (
+                    config::WindowMode::Follow,
+                    "跟随全局",
+                    format!("window-mode-{}-follow", card.tag),
+                ),
+                (
+                    config::WindowMode::Fullscreen,
+                    "全屏",
+                    format!("window-mode-{}-fullscreen", card.tag),
+                ),
+                (
+                    config::WindowMode::Window,
+                    "窗口",
+                    format!("window-mode-{}-window", card.tag),
+                ),
+            ] {
+                let button = Button::new(id)
+                    .label(label)
+                    .compact()
+                    .disabled(!connected)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_receiver_window_mode(card.tag, choice, window, cx);
+                    }));
+                buttons.push(if mode == choice {
+                    button.primary()
+                } else {
+                    button.secondary()
+                });
+            }
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(9.))
+                                    .h(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(card.accent)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT))
+                                            .child(card.title),
+                                    )
+                                    .child(
+                                        div().text_size(px(11.)).text_color(rgb(MUTED)).child(hint),
+                                    ),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap_2().children(buttons)),
+            );
+        }
+
+        GroupBox::new()
+            .id("window-modes")
+            .title(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("投屏窗口"),
+                    )
+                    .child(default_tag),
+            )
+            .p_4()
+            .gap_2()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child("默认全屏打开"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(MUTED))
+                                    .child(default_detail),
+                            ),
+                    )
+                    .child(
+                        Switch::new("window-default-fullscreen")
+                            .checked(default_fullscreen)
+                            .disabled(!connected)
+                            .on_click(cx.listener(|this, checked, window, cx| {
+                                this.set_default_fullscreen(*checked, window, cx);
+                            })),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(div().flex().flex_col().children(rows))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(rgb(MUTED))
+                    .child(
+                        "修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 于下一次投屏生效",
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn net_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let net = self.net_status.clone();
+        let net_title = network_title(net.as_ref());
+        let net_detail = net
+            .as_ref()
+            .map(netmode::Status::display_text)
+            .unwrap_or_else(|| "等待 cast-netmode 状态".to_string());
+        let net_mode = net.as_ref().map(|s| s.mode.clone()).unwrap_or_default();
+        let net_available = net.is_some();
+        let net_path = self.net.path();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(net_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(net_path),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .text_color(rgb(MUTED))
+                    .child(net_detail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        Button::new("netmode-wifi")
+                            .secondary()
+                            .label("切到 Wi-Fi 上网")
+                            .disabled(
+                                !net_available || self.net_busy || net_mode == netmode::MODE_WIFI,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_network("wifi", window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("netmode-miracast")
+                            .primary()
+                            .label("切到 Miracast 投屏")
+                            .disabled(
+                                !net_available
+                                    || self.net_busy
+                                    || net_mode == netmode::MODE_MIRACAST,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.switch_network("miracast", window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn settings_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let connected = self.connected();
+        let debug_overlay = self
+            .status
+            .as_ref()
+            .map(|status| status.config.debug_overlay)
+            .unwrap_or(true);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_8()
+            .child(settings_section(
+                "设备",
+                vec![
+                    settings_control_row(
+                        "设备名称",
+                        "会显示在其他设备的投屏列表中",
+                        div()
+                            .flex_shrink_0()
+                            .w(px(280.))
+                            .child(
+                                Input::new(&self.name_input)
+                                    .id("settings-name")
+                                    .aria_label("设备名称"),
+                            )
+                            .into_any_element(),
+                    ),
+                    settings_control_row(
+                        "DLNA 端口",
+                        "DLNA 接收端监听端口，默认 49494",
+                        div()
+                            .flex_shrink_0()
+                            .w(px(140.))
+                            .child(
+                                Input::new(&self.port_input)
+                                    .id("settings-port")
+                                    .aria_label("DLNA 端口"),
+                            )
+                            .into_any_element(),
+                    ),
+                ],
+            ))
+            .child(settings_section(
+                "调试",
+                vec![
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child("显示分辨率与帧率"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(MUTED))
+                                        .child("投屏画面左下角显示分辨率、右下角显示帧率（绿色）；正在投屏时在本次结束后生效"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("debug-overlay")
+                                .checked(debug_overlay)
+                                .disabled(!connected)
+                                .on_click(cx.listener(|this, checked, window, cx| {
+                                    this.set_debug_overlay(*checked, window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                ],
+            ))
+            .child(settings_section(
+                "应用",
+                vec![
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child("保存设置"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(MUTED))
+                                        .child("修改名称或端口会重启对应接收端，正在投屏会断开"),
+                                ),
+                        )
+                        .child(
+                            Button::new("settings-save")
+                                .primary()
+                                .label("保存设置")
+                                .disabled(!connected)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_settings(window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                ],
+            ))
+            .into_any_element()
+    }
+
+    fn logs_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let logs = if self.logs.is_empty() {
+            "暂无日志".to_string()
+        } else {
+            self.logs.clone()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .bg(rgb(CARD))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .rounded(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("运行日志"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(MUTED))
+                                            .child("自动刷新"),
+                                    )
+                                    .child(
+                                        Switch::new("logs-auto").checked(self.auto_log).on_click(
+                                            cx.listener(|this, checked, window, cx| {
+                                                this.auto_log = *checked;
+                                                if this.auto_log {
+                                                    this.refresh_logs(window, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                Button::new("logs-refresh")
+                                    .secondary()
+                                    .label("刷新")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.refresh_logs(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("logs")
+                    .test_support()
+                    .h(px(190.))
+                    .w_full()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(rgb(0x11151c))
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(0xc9d4e3))
+                            .child(logs),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn page_content(&self, cx: &mut Context<Self>) -> AnyElement {
+        match self.page {
+            Page::Home => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.status_card())
+                .child(self.quick_receivers(cx))
+                .child(self.quick_network(cx))
+                .into_any_element(),
+            Page::Receivers => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.receiver_cards(cx))
+                .child(self.window_card(cx))
+                .into_any_element(),
+            Page::Network => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.net_card(cx))
+                .into_any_element(),
+            Page::Settings => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.settings_card(cx))
+                .into_any_element(),
+            Page::Logs => div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(self.logs_card(cx))
+                .into_any_element(),
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.status.is_some()
+    }
+
+    fn receiver(&self, tag: &str) -> Option<&ReceiverStatus> {
+        self.status.as_ref()?.receivers.get(tag)
+    }
+
+    fn status_summary(&self) -> (&'static str, String) {
+        if self.service_busy {
+            ("启动中", "正在启动 cast-hub 接收服务".to_string())
+        } else if let Some(status) = &self.status {
+            if status.owner.is_empty() {
+                ("已连接", "等待设备投屏".to_string())
+            } else {
+                let title = owner_label(&status.owner);
+                ("投屏中", format!("当前来自 {title}"))
+            }
+        } else if let Some(err) = &self.conn_error {
+            ("未运行", err.clone())
+        } else {
+            ("连接中", "正在读取 cast-hub 状态".to_string())
+        }
+    }
+}
+
+fn owner_label(owner: &str) -> &str {
+    match owner {
+        config::AIRPLAY => "AirPlay",
+        config::DLNA => "DLNA",
+        config::MIRACAST => "Miracast",
+        other => other,
+    }
+}
+
+fn network_title(status: Option<&netmode::Status>) -> &'static str {
+    match status.map(|status| status.mode.as_str()) {
+        Some(netmode::MODE_WIFI) => "Wi-Fi 上网模式",
+        Some(netmode::MODE_MIRACAST) => "Miracast 投屏模式",
+        Some(netmode::MODE_MIRACAST_STOPPED) => "Miracast 已停止",
+        Some(netmode::MODE_CONFLICT) => "网络模式冲突",
+        _ => "正在检测无线网卡",
+    }
+}
+
+fn state_text(receiver: Option<&ReceiverStatus>) -> &'static str {
+    match receiver {
+        Some(r) if !r.enabled => "已关闭",
+        Some(r) => match r.state.as_str() {
+            "casting" => "正在投屏",
+            "suspended" => "已暂停",
+            _ => "等待连接",
+        },
+        None => "未知",
+    }
+}
+
+fn state_color(receiver: Option<&ReceiverStatus>) -> (u32, u32) {
+    match receiver {
+        Some(r) if !r.enabled => (MUTED, 0xf0f2f5),
+        Some(r) if r.state == "casting" => (GREEN, GREEN_SOFT),
+        Some(r) if r.state == "suspended" => (0xb98218, 0xfdf3df),
+        _ => (BLUE, BLUE_SOFT),
+    }
+}
+
+fn receiver_index(tag: &str) -> Option<usize> {
+    RECEIVERS.iter().position(|card| card.tag == tag)
+}
+
+fn receiver_toggle(
+    id: &'static str,
+    checked: bool,
+    busy: bool,
+    disabled: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .w(px(36.))
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .disabled(disabled || busy)
+                .on_click(on_click),
+        )
+        .when(busy, |this| {
+            this.child(
+                div()
+                    .id(SharedString::from(format!("{id}-loading")))
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(BLUE_SOFT))
+                    .child(
+                        Spinner::new()
+                            .with_size(Size::Small)
+                            .color(rgb(BLUE).into()),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn receiver_busy_chip(tag: &'static str, target: bool) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("receiver-busy-{tag}")))
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(6.))
+        .bg(rgb(BLUE_SOFT))
+        .text_size(px(12.))
+        .text_color(rgb(BLUE))
+        .child(
+            Spinner::new()
+                .with_size(Size::Small)
+                .color(rgb(BLUE).into()),
+        )
+        .child(if target {
+            "正在启用…"
+        } else {
+            "正在关闭…"
+        })
+        .into_any_element()
+}
+
+fn settings_section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+    let count = rows.len();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .pl(px(4.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(MUTED))
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .bg(rgb(CARD))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .rounded(px(14.))
+                .overflow_hidden()
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    div()
+                        .px_4()
+                        .py(px(14.))
+                        .when(index + 1 < count, |this| {
+                            this.border_b_1().border_color(rgb(BORDER))
+                        })
+                        .child(row)
+                        .into_any_element()
+                })),
+        )
+        .into_any_element()
+}
+
+fn settings_control_row(
+    title: &'static str,
+    detail: &'static str,
+    control: AnyElement,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(detail),
+                ),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+impl Render for CastApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scroll_id = SharedString::from(format!("page-scroll-{}", self.page.id()));
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .child(self.title_bar())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.sidebar(window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.page_header())
+                            .child(
+                                div()
+                                    .id(scroll_id)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .px(px(24.))
+                                            .pb(px(28.))
+                                            .child(self.page_content(cx)),
+                                    ),
+                            )
+                            .child(self.bottom_actions(cx)),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        TestAppContext, WindowBounds, WindowHandle, WindowOptions as TestWindowOptions, point, size,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct MockHub {
+        status: Mutex<Status>,
+        logs: Mutex<Vec<String>>,
+        commands: Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl MockHub {
+        fn new(status: Status) -> Self {
+            Self {
+                status: Mutex::new(status),
+                logs: Mutex::new(vec!["[hub] started".into(), "[airplay] waiting".into()]),
+                commands: Mutex::new(Vec::new()),
+                fail: false,
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl HubApi for MockHub {
+        fn status(&self) -> Result<Status, String> {
+            if self.fail {
+                return Err("连接失败".into());
+            }
+            Ok(self.status.lock().unwrap().clone())
+        }
+
+        fn logs(&self, _n: usize) -> Result<Vec<String>, String> {
+            if self.fail {
+                return Err("连接失败".into());
+            }
+            Ok(self.logs.lock().unwrap().clone())
+        }
+
+        fn command(&self, line: &str) -> Result<(), String> {
+            self.commands.lock().unwrap().push(line.to_string());
+            let mut status = self.status.lock().unwrap();
+            let mut parts = line.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some("enable"), Some(tag)) => {
+                    if let Some(r) = status.receivers.get_mut(tag) {
+                        r.enabled = true;
+                    }
+                }
+                (Some("disable"), Some(tag)) => {
+                    if let Some(r) = status.receivers.get_mut(tag) {
+                        r.enabled = false;
+                    }
+                }
+                (Some("set"), Some("window-default")) => {
+                    status.config.default_fullscreen = parts.next() == Some("fullscreen");
+                }
+                (Some("set"), Some("overlay")) => {
+                    status.config.debug_overlay = parts.next() == Some("on");
+                }
+                (Some("set"), Some("window")) => {
+                    if let (Some(tag), Some(mode)) = (parts.next(), parts.next())
+                        && let Some(mode) = config::WindowMode::parse(mode)
+                    {
+                        status.config.set_window_mode(tag, mode);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct MockNet {
+        status: Mutex<netmode::Status>,
+        switched: Mutex<Vec<String>>,
+    }
+
+    impl MockNet {
+        fn new(mode: &str) -> Self {
+            Self {
+                status: Mutex::new(netmode::Status {
+                    mode: mode.to_string(),
+                    interface: "wlan0".into(),
+                    p2pd_active: false,
+                    nm_unmanaged: false,
+                    nm_state: "disconnected".into(),
+                    detail: "测试网络".into(),
+                }),
+                switched: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl NetmodeApi for MockNet {
+        fn current(&self) -> netmode::Status {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn switch(&self, mode: &str) -> Result<String, String> {
+            self.switched.lock().unwrap().push(mode.into());
+            self.status.lock().unwrap().mode = mode.into();
+            Ok(format!("已切换到 {mode}"))
+        }
+
+        fn path(&self) -> String {
+            "/usr/bin/cast-netmode".into()
+        }
+    }
+
+    fn sample_status() -> Status {
+        let mut receivers = BTreeMap::new();
+        for tag in config::TAGS {
+            receivers.insert(
+                tag.to_string(),
+                ReceiverStatus {
+                    enabled: true,
+                    state: "idle".into(),
+                    owner: false,
+                },
+            );
+        }
+        Status {
+            owner: String::new(),
+            receivers,
+            config: Config {
+                name: "客厅电视".into(),
+                dlna_port: 49494,
+                receivers: config::TAGS
+                    .iter()
+                    .map(|t| ((*t).to_string(), true))
+                    .collect(),
+                ..Default::default()
+            },
+            p2p_connected: false,
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        hub: Arc<MockHub>,
+        net: Arc<MockNet>,
+    ) -> (WindowHandle<Root>, Entity<CastApp>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        cx.update(|cx| {
+            let (window, app) = gpui_kit::open_window(
+                TestWindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(980.), px(820.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let hub_api: Arc<dyn HubApi> = hub.clone();
+                    let net_api: Arc<dyn NetmodeApi> = net.clone();
+                    cx.new(|cx| CastApp::new(window, cx, hub_api, net_api, false))
+                },
+            )
+            .expect("open window");
+            (window.downcast::<Root>().expect("base root"), app)
+        })
+    }
+
+    fn render(cx: &mut TestAppContext, handle: WindowHandle<Root>, app: &Entity<CastApp>) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_status(Ok(sample_status()), window, cx);
+                app.net_status = Some(MockNet::new(netmode::MODE_WIFI).current());
+                cx.notify();
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    fn goto(cx: &mut TestAppContext, handle: WindowHandle<Root>, nav_id: &'static str) {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(nav_id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn renders_quick_home_and_detailed_pages(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub, net);
+        render(cx, handle, &app);
+        cx.update_window(handle.into(), |_, window, _| {
+            for id in [
+                "pill",
+                "status",
+                "receiver-airplay",
+                "receiver-dlna",
+                "receiver-miracast",
+                "netmode-wifi",
+                "netmode-miracast",
+                "start-service",
+                "open-config",
+                "quit",
+            ] {
+                assert!(
+                    window.try_find(id).is_some(),
+                    "缺少首页控件 {id}，已注册路径: {}",
+                    window.find_all("pill").len()
+                );
+            }
+            assert!(
+                window.try_find("settings-save").is_none(),
+                "设置表单不应出现在首页"
+            );
+            assert!(window.try_find("logs").is_none(), "日志面板不应出现在首页");
+            assert_eq!(window.find("receiver-airplay").checked(), Some(true));
+            assert_eq!(window.find("receiver-dlna").checked(), Some(true));
+            assert_eq!(window.find("receiver-miracast").checked(), Some(true));
+            assert_eq!(
+                window.find("start-service").disabled(),
+                Some(true),
+                "服务在线时启动按钮应禁用"
+            );
+        })
+        .unwrap();
+
+        goto(cx, handle, "nav-settings");
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("settings-name").is_some());
+            assert!(window.try_find("settings-port").is_some());
+            assert!(window.try_find("settings-save").is_some());
+            assert!(window.try_find("debug-overlay").is_some());
+            assert_eq!(window.find("debug-overlay").checked(), Some(true));
+            assert!(window.try_find("logs").is_none(), "日志不属于设置页");
+        })
+        .unwrap();
+
+        goto(cx, handle, "nav-logs");
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("logs").is_some());
+            assert!(window.try_find("settings-save").is_none());
+            assert!(
+                window.try_find("start-service").is_some(),
+                "底部操作栏应始终固定显示"
+            );
+            let y = window.find("start-service").bounds().origin.y.as_f32();
+            assert!(y > 700., "底部操作栏没有固定在窗口底部: y={y}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_collapses_and_switches_pages(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub, net);
+        assert!(
+            app.read_with(cx, |app, _| app.brand_icon.is_some()),
+            "品牌 SVG 图标没有成功渲染"
+        );
+        render(cx, handle, &app);
+        cx.update_window(handle.into(), |_, window, cx| {
+            for id in [
+                "sidebar",
+                "sidebar-toggle",
+                "sidebar-brand-icon",
+                "sidebar-brand-text",
+                "nav-home",
+                "nav-receivers",
+                "nav-network",
+                "nav-settings",
+                "nav-logs",
+            ] {
+                assert!(window.try_find(id).is_some(), "缺少控件 {id}");
+            }
+            assert_eq!(window.find("sidebar").bounds().size.width, px(224.));
+            let icon_center = window
+                .find("sidebar-brand-icon")
+                .bounds()
+                .center()
+                .y
+                .as_f32();
+            let text_center = window
+                .find("sidebar-brand-text")
+                .bounds()
+                .center()
+                .y
+                .as_f32();
+            assert!(
+                (icon_center - text_center).abs() <= 0.5,
+                "品牌图标和文字没有垂直居中: {icon_center} vs {text_center}"
+            );
+            window.click("sidebar-toggle", cx);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(Duration::from_millis(SIDEBAR_ANIMATION_MS));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, _| {
+            assert_eq!(window.find("sidebar").bounds().size.width, px(64.));
+        })
+        .unwrap();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("nav-network", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("netmode-wifi").is_some());
+            assert!(window.try_find("receiver-airplay").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_airplay_switch_sends_disable_and_enable(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("receiver-airplay", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(hub.commands(), vec!["disable airplay"]);
+        cx.update_window(handle.into(), |_, window, _| {
+            assert_eq!(window.find("receiver-airplay").checked(), Some(false));
+            assert_eq!(
+                window.find("receiver-airplay").disabled(),
+                Some(true),
+                "切换期间开关应显示 loading 并禁止重复点击"
+            );
+            assert!(
+                window.try_find("receiver-airplay-loading").is_some(),
+                "缺少开关 loading 指示"
+            );
+            assert!(
+                window.try_find("receiver-busy-airplay").is_some(),
+                "缺少切换中的状态提示"
+            );
+        })
+        .unwrap();
+
+        cx.executor()
+            .advance_clock(Duration::from_millis(RECEIVER_LOADING_MS));
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("receiver-airplay-loading").is_none());
+            assert!(window.try_find("receiver-busy-airplay").is_none());
+        })
+        .unwrap();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("receiver-airplay", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(RECEIVER_LOADING_MS));
+        cx.run_until_parked();
+        assert_eq!(
+            hub.commands(),
+            vec!["disable airplay".to_string(), "enable airplay".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn saving_settings_sends_name_and_port_changes(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-settings");
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.name_input.update(cx, |state, cx| {
+                    state.set_value("书房电视", window, cx);
+                });
+                app.port_input.update(cx, |state, cx| {
+                    state.set_value("49501", window, cx);
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("settings-save", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let commands = hub.commands();
+        assert!(
+            commands.contains(&"set name 书房电视".to_string()),
+            "{commands:?}"
+        );
+        assert!(
+            commands.contains(&"set dlna-port 49501".to_string()),
+            "{commands:?}"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(
+                !window.notifications(cx).is_empty(),
+                "保存设置后应显示 toast"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn netmode_buttons_are_disabled_for_current_mode(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub, net);
+        render(cx, handle, &app);
+        cx.update_window(handle.into(), |_, window, _| {
+            assert_eq!(window.find("netmode-wifi").disabled(), Some(true));
+            assert_eq!(window.find("netmode-miracast").disabled(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shows_disconnected_state_when_hub_is_unreachable(cx: &mut TestAppContext) {
+        let mut hub = MockHub::new(sample_status());
+        hub.fail = true;
+        let hub = Arc::new(hub);
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub, net);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_status(Err("连接失败".into()), window, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.find("pill").visible());
+            assert_eq!(window.find("receiver-airplay").disabled(), Some(true));
+            assert_eq!(
+                window.find("start-service").disabled(),
+                None,
+                "服务未运行时应允许手动启动"
+            );
+        })
+        .unwrap();
+        let (connected, (summary, _)) =
+            app.read_with(cx, |app, _| (app.connected(), app.status_summary()));
+        assert!(!connected, "服务不可达时不能被判定为在线");
+        assert_eq!(summary, "未运行");
+    }
+
+    #[gpui_kit::test]
+    fn receiver_page_window_mode_controls_send_commands(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-receivers");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            for id in [
+                "window-default-fullscreen",
+                "window-mode-airplay-follow",
+                "window-mode-airplay-fullscreen",
+                "window-mode-airplay-window",
+                "window-mode-dlna-follow",
+                "window-mode-dlna-fullscreen",
+                "window-mode-dlna-window",
+                "window-mode-miracast-follow",
+                "window-mode-miracast-fullscreen",
+                "window-mode-miracast-window",
+            ] {
+                assert!(window.try_find(id).is_some(), "缺少窗口模式控件 {id}");
+            }
+            assert_eq!(
+                window.find("window-default-fullscreen").checked(),
+                Some(false)
+            );
+            window.click("window-default-fullscreen", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            hub.commands()
+                .contains(&"set window-default fullscreen".to_string()),
+            "{:?}",
+            hub.commands()
+        );
+        cx.update_window(handle.into(), |_, window, _| {
+            assert_eq!(
+                window.find("window-default-fullscreen").checked(),
+                Some(true)
+            );
+        })
+        .unwrap();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("window-mode-dlna-window", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            hub.commands()
+                .contains(&"set window dlna window".to_string()),
+            "{:?}",
+            hub.commands()
+        );
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.window_mode(config::DLNA), config::WindowMode::Window);
+            assert_eq!(app.window_mode(config::AIRPLAY), config::WindowMode::Follow);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn debug_overlay_switch_sends_commands_and_reflects_state(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-settings");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(window.find("debug-overlay").checked(), Some(true));
+            window.click("debug-overlay", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            hub.commands().contains(&"set overlay off".to_string()),
+            "{:?}",
+            hub.commands()
+        );
+        cx.update_window(handle.into(), |_, window, _| {
+            assert_eq!(window.find("debug-overlay").checked(), Some(false));
+        })
+        .unwrap();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("debug-overlay", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            hub.commands().contains(&"set overlay on".to_string()),
+            "{:?}",
+            hub.commands()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn debug_overlay_switch_is_disabled_when_hub_is_unreachable(cx: &mut TestAppContext) {
+        let mut hub = MockHub::new(sample_status());
+        hub.fail = true;
+        let hub = Arc::new(hub);
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub, net);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.page = Page::Settings;
+                app.apply_status(Err("连接失败".into()), window, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("debug-overlay").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn window_mode_controls_are_disabled_when_hub_is_unreachable(cx: &mut TestAppContext) {
+        let mut hub = MockHub::new(sample_status());
+        hub.fail = true;
+        let hub = Arc::new(hub);
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub, net);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.page = Page::Receivers;
+                app.apply_status(Err("连接失败".into()), window, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("window-default-fullscreen").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("window-mode-airplay-window").disabled(),
+                Some(true)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn desktop_entry_matches_window_identity_and_icon() {
+        let desktop = include_str!("../../packaging/cast-gui.desktop");
+        let icon = include_str!("../../assets/cast.svg");
+
+        assert!(desktop.contains(&format!("StartupWMClass={APP_ID}")));
+        assert!(desktop.contains("Name=投屏中心"));
+        assert!(desktop.contains("Icon=cast"));
+        assert!(icon.contains("viewBox=\"0 0 128 128\""));
+        assert!(icon.contains("<title>投屏中心</title>"));
+    }
+
+    #[test]
+    fn sidebar_icons_are_bundled() {
+        use gpui_kit::AssetSource as _;
+        use gpui_kit::component::IconNamed as _;
+
+        let assets = gpui_kit::assets::Assets;
+        let icons = Page::ALL
+            .map(Page::icon)
+            .into_iter()
+            .chain([IconName::PanelLeftOpen, IconName::PanelLeftClose]);
+        for icon in icons {
+            let path = icon.path();
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "缺少图标资源: {path}"
+            );
+        }
+    }
+}
