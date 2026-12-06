@@ -12,7 +12,7 @@ use x11::xlib;
 const WINDOW_MARGIN: u32 = 100;
 const OSD_COLOR: u32 = 0xff00ff00;
 const OSD_UPDATE: Duration = Duration::from_millis(500);
-const LELINK_SCALE: &str = "videoscale add-borders=true";
+const LELINK_SCALE: &str = "videoscale name=lelink_scale add-borders=true";
 
 const OSD_RES_ELEMENT: &str = "cast_osd_res";
 const OSD_FPS_ELEMENT: &str = "cast_osd_fps";
@@ -338,6 +338,7 @@ pub(crate) struct MirrorPlayer {
     bus: gst::Bus,
     window: WindowState,
     decoded: Arc<AtomicBool>,
+    redraw: ResizeRedraw,
 }
 
 impl MirrorPlayer {
@@ -378,6 +379,9 @@ impl MirrorPlayer {
             flag.store(true, Ordering::Relaxed);
             gst::PadProbeReturn::Remove
         });
+        let scale = pipeline
+            .by_name("lelink_scale")
+            .ok_or_else(|| anyhow::anyhow!("找不到镜像缩放器"))?;
         let bus = pipeline.bus().expect("pipeline has a bus");
         let player = Self {
             pipeline,
@@ -385,6 +389,7 @@ impl MirrorPlayer {
             bus,
             window,
             decoded,
+            redraw: ResizeRedraw::new(&scale),
         };
         player.pipeline.set_state(gst::State::Playing)?;
         Ok(player)
@@ -413,6 +418,7 @@ impl MirrorPlayer {
                 _ => {}
             }
         }
+        self.redraw.refresh()?;
         Ok(())
     }
 }
@@ -420,6 +426,61 @@ impl MirrorPlayer {
 impl Drop for MirrorPlayer {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+struct ResizeRedraw {
+    input: gst::Pad,
+    output: gst::Pad,
+    last: Arc<Mutex<Option<gst::Buffer>>>,
+}
+
+impl ResizeRedraw {
+    fn new(scale: &gst::Element) -> Self {
+        let input = scale.static_pad("sink").expect("videoscale has a sink pad");
+        let output = scale
+            .static_pad("src")
+            .expect("videoscale has a source pad");
+        let last = Arc::new(Mutex::new(None));
+        let cache = last.clone();
+        input.add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, probe| {
+                let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(buffer) = probe.buffer() {
+                    *cached = Some(buffer.clone());
+                } else if probe.event().is_some_and(|event| {
+                    matches!(
+                        event.view(),
+                        gst::EventView::Caps(_) | gst::EventView::StreamStart(_)
+                    )
+                }) {
+                    *cached = None;
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        Self {
+            input,
+            output,
+            last,
+        }
+    }
+
+    fn refresh(&self) -> Result<(), gst::FlowError> {
+        if !self.output.needs_reconfigure() {
+            return Ok(());
+        }
+        // Serialize replay with incoming frames and caps. A fresh frame may
+        // already have handled the resize by the time we acquire the lock.
+        let _stream = self.input.stream_lock();
+        if self.output.needs_reconfigure() {
+            let buffer = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(buffer) = buffer {
+                self.input.chain(buffer)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1184,6 +1245,112 @@ mod tests {
         let landscape = vec![true; 64];
         let portrait = (0..64).map(|x| (23..41).contains(&x)).collect();
         assert_eq!(observed, [landscape.clone(), portrait, landscape]);
+    }
+
+    #[test]
+    fn lelink_redraws_last_frame_on_resize_without_new_input() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time caps=video/x-raw,format=RGBx,width=16,height=9,framerate=30/1 ! \
+             {LELINK_SCALE} ! capsfilter name=viewport ! appsink name=output sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let viewport = pipeline.by_name("viewport").unwrap();
+        let resize = |width: i32, height: i32| {
+            viewport.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", width)
+                    .field("height", height)
+                    .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                    .build(),
+            );
+        };
+        let redraw = ResizeRedraw::new(&pipeline.by_name("lelink_scale").unwrap());
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let output = pipeline
+            .by_name("output")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        resize(16, 9);
+        pipeline.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![255; 16 * 9 * 4]))
+            .unwrap();
+        let mut sizes = Vec::new();
+        for (width, height) in [(16, 9), (64, 36), (16, 9)] {
+            resize(width, height);
+            redraw.refresh().unwrap();
+            let sample = output.try_pull_sample(gst::ClockTime::from_seconds(1));
+            sizes.push(sample.map(|sample| {
+                let frame_info = gst_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+                let map = sample.buffer().unwrap().map_readable().unwrap();
+                assert_eq!(map.as_slice()[0], 255);
+                (frame_info.width(), frame_info.height())
+            }));
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert_eq!(sizes, [Some((16, 9)), Some((64, 36)), Some((16, 9))]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display and xdotool"]
+    fn lelink_redraws_paused_x11_window_after_resize() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=src is-live=true format=time caps=video/x-raw,format=RGBx,width=320,height=180,framerate=30/1 ! \
+             videoconvert ! {LELINK_SCALE} ! ximagesink name=output sync=false force-aspect-ratio=true"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let redraw = ResizeRedraw::new(&pipeline.by_name("lelink_scale").unwrap());
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let output = pipeline.by_name("output").unwrap();
+        let sink = output.static_pad("sink").unwrap();
+        let window = WindowState::new(false);
+        let bus = pipeline.bus().unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        src.push_buffer(gst::Buffer::from_mut_slice(vec![255; 320 * 180 * 4]))
+            .unwrap();
+        let (_, state, _) = pipeline.state(gst::ClockTime::from_seconds(2));
+        assert_eq!(state, gst::State::Playing);
+        while let Some(msg) = bus.pop() {
+            window.handle_element(&msg);
+        }
+        let xid = window.inner.lock().unwrap().xid;
+        assert_ne!(xid, 0);
+        for size in [video(640, 360), video(240, 135)] {
+            assert!(
+                std::process::Command::new("xdotool")
+                    .args([
+                        "windowsize",
+                        &xid.to_string(),
+                        &size.width.to_string(),
+                        &size.height.to_string()
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while pad_video_size(&sink) != Some(size) && Instant::now() < deadline {
+                redraw.refresh().unwrap();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(pad_video_size(&sink), Some(size));
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     #[test]

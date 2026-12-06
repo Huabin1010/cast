@@ -50,6 +50,35 @@ impl WindowMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LelinkQuality {
+    #[serde(rename = "720p")]
+    P720,
+    #[default]
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "1440p")]
+    P1440,
+}
+
+impl LelinkQuality {
+    pub const ALL: [Self; 3] = [Self::P720, Self::P1080, Self::P1440];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|quality| quality.as_str() == value)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub name: String,
@@ -59,6 +88,8 @@ pub struct Config {
     pub default_fullscreen: bool,
     #[serde(default)]
     pub window_modes: BTreeMap<String, WindowMode>,
+    #[serde(default)]
+    pub lelink_quality: LelinkQuality,
     #[serde(default = "default_debug_overlay")]
     pub debug_overlay: bool,
     #[serde(default)]
@@ -83,6 +114,8 @@ struct RawConfig {
     default_fullscreen: bool,
     #[serde(default)]
     window_modes: BTreeMap<String, String>,
+    #[serde(default)]
+    lelink_quality: String,
     #[serde(default = "default_debug_overlay")]
     debug_overlay: bool,
     #[serde(default)]
@@ -132,6 +165,7 @@ impl Default for Config {
                 .collect(),
             default_fullscreen: false,
             window_modes: BTreeMap::new(),
+            lelink_quality: LelinkQuality::default(),
             debug_overlay: true,
             autostart: false,
             silent_start: false,
@@ -187,6 +221,7 @@ impl Config {
             }
         }
         cfg.default_fullscreen = raw.default_fullscreen;
+        cfg.lelink_quality = LelinkQuality::parse(&raw.lelink_quality).unwrap_or_default();
         cfg.debug_overlay = raw.debug_overlay;
         cfg.autostart = raw.autostart;
         cfg.silent_start = raw.silent_start;
@@ -348,6 +383,7 @@ mod tests {
         cfg.set_enabled(LELINK, true);
         cfg.set_window_mode(AIRPLAY, WindowMode::Fullscreen);
         cfg.set_window_mode(DLNA, WindowMode::Window);
+        cfg.lelink_quality = LelinkQuality::P1440;
         cfg.debug_overlay = false;
         cfg.autostart = true;
         cfg.silent_start = true;
@@ -446,7 +482,11 @@ mod tests {
     #[test]
     fn load_keeps_defaults_for_invalid_optional_fields() {
         let path = temp_path("invalid-fields");
-        fs::write(&path, r#"{"name":"","dlna_port":0,"receivers":{}}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"name":"","dlna_port":0,"receivers":{},"lelink_quality":"unknown"}"#,
+        )
+        .unwrap();
         let cfg = Config::load_from(&path).unwrap();
         assert_eq!(cfg, Config::default());
         let _ = fs::remove_file(path);

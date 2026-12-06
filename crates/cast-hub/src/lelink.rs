@@ -7,7 +7,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use cast_core::{config::LELINK, logbus::LogBus};
+use cast_core::{
+    config::{LELINK, LelinkQuality},
+    logbus::LogBus,
+};
 use gio::glib::{Variant, variant::ObjectPath};
 use openssl::{
     hash::MessageDigest,
@@ -25,12 +28,24 @@ const MIRROR: u16 = 7100;
 const MAX_CONTROL: usize = 32 * 1024;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
-const STREAM_INFO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+const PLAYER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn stream_info(quality: LelinkQuality) -> Vec<u8> {
+    let (width, height) = match quality {
+        LelinkQuality::P720 => (1280, 720),
+        LelinkQuality::P1080 => (1920, 1080),
+        LelinkQuality::P1440 => (2560, 1440),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>width</key><integer>1920</integer><key>height</key><integer>1080</integer>
+<key>width</key><integer>{width}</integer><key>height</key><integer>{height}</integer>
 <key>refreshRate</key><real>0.0166666667</real>
 <key>overscanned</key><false/><key>version</key><string>150.33</string>
-</dict></plist>"#;
+</dict></plist>"#
+    )
+    .into_bytes()
+}
 
 pub(crate) struct Lelink {
     enabled: bool,
@@ -46,6 +61,7 @@ pub(crate) struct Lelink {
 struct Options {
     fullscreen: AtomicBool,
     overlay: AtomicBool,
+    quality: Mutex<LelinkQuality>,
 }
 
 #[derive(Default)]
@@ -62,6 +78,7 @@ impl Lelink {
         enabled: bool,
         fullscreen: bool,
         overlay: bool,
+        quality: LelinkQuality,
     ) -> Self {
         Self {
             enabled,
@@ -71,6 +88,7 @@ impl Lelink {
             options: Arc::new(Options {
                 fullscreen: fullscreen.into(),
                 overlay: overlay.into(),
+                quality: Mutex::new(quality),
             }),
             worker: None,
             retry_at: Instant::now(),
@@ -108,6 +126,14 @@ impl Lelink {
     }
     pub(crate) fn set_debug_overlay(&self, value: bool) {
         self.options.overlay.store(value, Relaxed);
+    }
+
+    pub(crate) fn set_quality(&self, quality: LelinkQuality) {
+        *self
+            .options
+            .quality
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = quality;
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -369,11 +395,12 @@ impl Server {
                         return req.reply(reader.get_mut(), "503 Service Unavailable", "", "", &[]);
                     }
                     pending.insert(peer, (Instant::now(), FrameCipher::new(agent, time)?));
-                    (
-                        "200 OK",
-                        "text/x-apple-plist+xml",
-                        STREAM_INFO.as_bytes().to_vec(),
-                    )
+                    let quality = *self
+                        .options
+                        .quality
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    ("200 OK", "text/x-apple-plist+xml", stream_info(quality))
                 }
                 ("POST", "/stream", false) if is_mirror => {
                     let cipher = self
@@ -498,7 +525,7 @@ impl Server {
     fn play(&self, reader: &mut BufReader<TcpStream>, mut cipher: FrameCipher) -> Result<()> {
         reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(500)))?;
+            .set_read_timeout(Some(PLAYER_POLL_INTERVAL))?;
         let mut config = Vec::new();
         let mut player: Option<MirrorPlayer> = None;
         let mut header = [0; 128];
@@ -1064,6 +1091,52 @@ mod tests {
         let mut frame = Vec::new();
         reader.read_to_end(&mut frame).unwrap();
         assert_eq!(frame, [0, 255]);
+    }
+
+    #[test]
+    fn stream_xml_advertises_selected_quality_on_next_connection() {
+        let ip = Ipv4Addr::LOCALHOST;
+        let lelink = Lelink::new(
+            Arc::new(LogBus::new(10, None)),
+            "test",
+            true,
+            false,
+            true,
+            LelinkQuality::default(),
+        );
+        let server = Server::new(
+            "test".into(),
+            Arc::default(),
+            lelink.options.clone(),
+            lelink.log.clone(),
+        );
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        for (quality, width, height) in [
+            (LelinkQuality::P1080, 1920, 1080),
+            (LelinkQuality::P1440, 2560, 1440),
+            (LelinkQuality::P720, 1280, 720),
+        ] {
+            lelink.set_quality(quality);
+            thread::scope(|scope| {
+                let worker =
+                    scope.spawn(|| server.client(listener.accept().unwrap().0, (ip, ip), true));
+                let mut client = TcpStream::connect(address).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                client.write_all(b"GET /stream.xml HTTP/1.1\r\nStream-Time: 1\r\nUser-Agent: Happycast/1.0\r\n\r\n").unwrap();
+                client.shutdown(Shutdown::Write).unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).unwrap();
+                worker.join().unwrap().unwrap();
+                assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+                let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+                assert!(body.contains(&format!("<key>width</key><integer>{width}</integer>")));
+                assert!(body.contains(&format!("<key>height</key><integer>{height}</integer>")));
+                assert!(body.contains("<key>refreshRate</key><real>0.0166666667</real>"));
+            });
+        }
     }
 
     #[test]

@@ -69,6 +69,8 @@ Whenever a cast starts, `cast-hub` pauses the other receivers and brings them ba
 
 Enable 模拟电视 in Cast Center or run `cast-hub enable lelink`. With the phone and desktop on the same IPv4 subnet, use Xiaomi's built-in Cast settings to select the desktop name. The desktop may use Ethernet; no Wi-Fi Direct, phone app, ADB, or root is needed.
 
+In Settings → Device → 模拟电视分辨率, choose 720p (1280×720), 1080p (1920×1080, default), or 1440p (2560×1440), then reconnect. These are target sizes advertised to the phone, not desktop upscaling. The phone and its encoder choose the actual output. Legacy LeLink has no verified native-resolution setting, and 1440p does not guarantee a match with the phone display. Enable the resolution and FPS overlay to see the received resolution in the lower-left corner.
+
 Use only on a trusted LAN: the legacy protocol has no pairing verification. It is off by default and uses Avahi mDNS discovery and TCP ports `52266` and `7100`.
 
 Legacy LeLink supports H.264 video and 44.1 kHz stereo AAC-ELD audio. Audio uses a UDP port negotiated per session and plays through the desktop's default output using GStreamer's `avdec_aac` (`gstreamer1.0-libav`) and `pulsesink`. If video works but audio does not, check whether the phone is playing media that can be cast, whether the desktop output is correct, and whether the firewall allows the phone to reach the negotiated UDP port. Audio and video do not share a playback clock, so network jitter can affect lip sync.

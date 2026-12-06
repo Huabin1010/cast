@@ -889,6 +889,30 @@ impl CastApp {
         );
     }
 
+    fn lelink_quality(&self) -> config::LelinkQuality {
+        self.status
+            .as_ref()
+            .map(|status| status.config.lelink_quality)
+            .unwrap_or_default()
+    }
+
+    fn set_lelink_quality(
+        &mut self,
+        quality: config::LelinkQuality,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lelink_quality() != quality {
+            let label = quality.as_str();
+            self.run_commands(
+                vec![format!("set lelink-quality {label}")],
+                Some(format!("已选择 {label}，重新连接模拟电视后生效")),
+                window,
+                cx,
+            );
+        }
+    }
+
     fn set_autostart(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.status.as_ref().map(|status| status.config.autostart) == Some(on) {
             return;
@@ -2235,6 +2259,23 @@ impl CastApp {
             });
         }
 
+        let quality = self.lelink_quality();
+        let quality_buttons = config::LelinkQuality::ALL.map(|choice| {
+            let label = choice.as_str();
+            let button = Button::new(SharedString::from(format!("lelink-quality-{label}")))
+                .label(label)
+                .compact()
+                .disabled(!connected)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_lelink_quality(choice, window, cx);
+                }));
+            if choice == quality {
+                button.primary()
+            } else {
+                button.secondary()
+            }
+        });
+
         div()
             .flex()
             .flex_col()
@@ -2269,6 +2310,30 @@ impl CastApp {
                                     .id("settings-port")
                                     .aria_label("DLNA 端口"),
                             )
+                            .into_any_element(),
+                    ),
+                    settings_control_row(
+                        "模拟电视分辨率",
+                        "重新连接后生效，实际分辨率由手机决定",
+                        &c,
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .children(quality_buttons)
+                            .into_any_element(),
+                    ),
+                    settings_control_row(
+                        "保存名称与端口",
+                        "修改名称或端口会重启对应接收端，正在投屏会断开",
+                        &c,
+                        Button::new("settings-save")
+                            .primary()
+                            .label("保存名称与端口")
+                            .disabled(!connected)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_settings(window, cx);
+                            }))
                             .into_any_element(),
                     ),
                 ],
@@ -2382,47 +2447,6 @@ impl CastApp {
                                 .disabled(!connected)
                                 .on_click(cx.listener(|this, checked, window, cx| {
                                     this.set_debug_overlay(*checked, window, cx);
-                                })),
-                        )
-                        .into_any_element(),
-                ],
-            ))
-            .child(settings_section(
-                "应用",
-                &c,
-                vec![
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c.text)
-                                        .child("保存设置"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(c.muted)
-                                        .child("修改名称或端口会重启对应接收端，正在投屏会断开"),
-                                ),
-                        )
-                        .child(
-                            Button::new("settings-save")
-                                .primary()
-                                .label("保存设置")
-                                .disabled(!connected)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_settings(window, cx);
                                 })),
                         )
                         .into_any_element(),
@@ -2983,6 +3007,11 @@ mod tests {
                 (Some("set"), Some("overlay")) => {
                     status.config.debug_overlay = parts.next() == Some("on");
                 }
+                (Some("set"), Some("lelink-quality")) => {
+                    if let Some(quality) = parts.next().and_then(config::LelinkQuality::parse) {
+                        status.config.lelink_quality = quality;
+                    }
+                }
                 (Some("set"), Some("window")) => {
                     if let (Some(tag), Some(mode)) = (parts.next(), parts.next())
                         && let Some(mode) = config::WindowMode::parse(mode)
@@ -3512,6 +3541,38 @@ mod tests {
         app.read_with(cx, |app, _| {
             assert_eq!(app.window_mode(config::DLNA), config::WindowMode::Window);
             assert_eq!(app.window_mode(config::AIRPLAY), config::WindowMode::Follow);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn settings_lelink_quality_sends_command_and_refreshes_status(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_WIFI));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-settings");
+
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.lelink_quality(), config::LelinkQuality::P1080);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            for id in [
+                "lelink-quality-720p",
+                "lelink-quality-1080p",
+                "lelink-quality-1440p",
+            ] {
+                assert!(window.try_find(id).is_some(), "缺少分辨率档位 {id}");
+            }
+            window.click("lelink-quality-1440p", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(
+            hub.commands()
+                .contains(&"set lelink-quality 1440p".to_string())
+        );
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.lelink_quality(), config::LelinkQuality::P1440);
         });
     }
 
