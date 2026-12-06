@@ -69,7 +69,9 @@ Whenever a cast starts, `cast-hub` pauses the other receivers and brings them ba
 
 Enable 模拟电视 in Cast Center or run `cast-hub enable lelink`. With the phone and desktop on the same IPv4 subnet, use Xiaomi's built-in Cast settings to select the desktop name. The desktop may use Ethernet; no Wi-Fi Direct, phone app, ADB, or root is needed.
 
-Use only on a trusted LAN: the legacy protocol has no pairing verification. It is off by default and uses Avahi mDNS discovery and TCP ports `52266` and `7100`. Only legacy LeLink H.264 video is supported; audio is not implemented.
+Use only on a trusted LAN: the legacy protocol has no pairing verification. It is off by default and uses Avahi mDNS discovery and TCP ports `52266` and `7100`.
+
+Legacy LeLink supports H.264 video and 44.1 kHz stereo AAC-ELD audio. Audio uses a UDP port negotiated per session and plays through the desktop's default output using GStreamer's `avdec_aac` (`gstreamer1.0-libav`) and `pulsesink`. If video works but audio does not, check whether the phone is playing media that can be cast, whether the desktop output is correct, and whether the firewall allows the phone to reach the negotiated UDP port. Audio and video do not share a playback clock, so network jitter can affect lip sync.
 
 AirPlay now uses TCP `7002` instead of `7100` for mirroring to avoid a port conflict. Its other ports are unchanged. Check `7002` if your firewall allows AirPlay by individual port.
 
