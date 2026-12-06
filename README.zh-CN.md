@@ -195,6 +195,7 @@ cast-gui
 - 三张协议卡片：分别启用 / 暂停 AirPlay、DLNA、Miracast（立即生效并写入配置）；
 - 无线网卡：显示当前是 Wi-Fi 上网还是 Miracast 独占，并可一键切换（切换会请求管理员授权）；
 - 设置：修改设备名、DLNA 端口，开启/关闭投屏画面上的分辨率与帧率显示（默认开启）；
+- 启动：设置登录后是否自动启动投屏中心，以及启动时是否静默最小化到系统托盘；
 - 日志：实时查看 `cast-hub` 最近日志；
 - 服务：服务未运行时可直接从面板启动，或打开配置目录。
 
@@ -204,9 +205,13 @@ cast-gui
 cast-hub set name 客厅电视
 cast-hub set dlna-port 49494
 cast-hub set overlay off
+cast-hub set autostart on
+cast-hub set silent-start on
 cast-hub enable miracast
 cast-hub disable airplay
 ```
+
+开机启动是当前用户级别的设置：开启后会在 `~/.config/autostart/cast-gui.desktop` 写入自启动项，关闭时删除该文件，不需要 sudo。静默启动开启后，`cast-gui` 启动时窗口不会弹出，而是直接最小化到系统托盘，点击托盘图标即可恢复；投屏开始时播放窗口仍会照常自动弹出。
 
 ---
 

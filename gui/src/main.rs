@@ -10,45 +10,33 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::group_box::GroupBox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, Size, TitleBar, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, RenderImage,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
+    AnyElement, App, AppContext as _, Bounds, Context, Div, Entity, Focusable as _, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, RenderImage,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, WindowBounds,
     WindowDecorations, WindowOptions, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 
 mod single_instance;
+mod theme_colors;
 mod tray;
 mod tray_icon;
 
 use single_instance::Launch;
+use theme_colors::{Palette, ThemeChoice, apply_theme, load_theme_choice, save_theme_choice};
 use tray::{TrayAction, TrayBridge, TrayReceiver, TraySnapshot, TrayState};
 
 const APP_ID: &str = "cast-gui";
 const APP_NAME: &str = "投屏中心";
-
-const BG: u32 = 0xf4f6fa;
-const CARD: u32 = 0xffffff;
-const BORDER: u32 = 0xe3e7ef;
-const TEXT: u32 = 0x1f2430;
-const MUTED: u32 = 0x77808f;
-const GREEN: u32 = 0x2f9e6b;
-const GREEN_SOFT: u32 = 0xe7f6ee;
-const RED: u32 = 0xc24545;
-const RED_SOFT: u32 = 0xfbeaea;
-const BLUE: u32 = 0x3b6fd4;
-const BLUE_SOFT: u32 = 0xecf2ff;
 
 fn main() {
     let instance = match Launch::acquire() {
@@ -62,6 +50,8 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_app_identity(APP_ID, APP_NAME);
+            // 先按上次选择设定主题，避免窗口首次绘制时闪一下浅色。
+            apply_theme(load_theme_choice(), None, cx);
             let options = WindowOptions {
                 app_id: Some(APP_ID.to_string()),
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -323,7 +313,7 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Page::Home => "常用开关与设备状态一览，更多功能请使用左侧菜单",
+            Page::Home => "快捷管理接收端与网络模式，更多功能请使用左侧菜单",
             Page::Receivers => "管理接收服务与投屏窗口模式",
             Page::Network => "在 Wi-Fi 上网与 Miracast 投屏模式之间切换",
             Page::Settings => "修改设备名称与 DLNA 端口",
@@ -359,6 +349,9 @@ pub struct CastApp {
     tray: Option<TrayBridge>,
     page: Page,
     sidebar_collapsed: bool,
+    theme_choice: ThemeChoice,
+    /// 跟随系统外观时，系统主题变化需要重新应用。
+    _appearance_subscription: Option<Subscription>,
 }
 
 struct CastToast;
@@ -368,7 +361,8 @@ struct SidebarTooltip {
 }
 
 impl Render for SidebarTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Palette::get(cx);
         // GPUI places tooltips at the pointer; keep the visible card clear of the
         // collapsed sidebar so it always reads as a tooltip on the right.
         div().pl(px(32.)).child(
@@ -377,9 +371,9 @@ impl Render for SidebarTooltip {
                 .py(px(5.))
                 .rounded(px(7.))
                 .border_1()
-                .border_color(rgb(0x363d4b))
-                .bg(rgb(TEXT))
-                .text_color(rgb(CARD))
+                .border_color(c.tooltip_border)
+                .bg(c.text)
+                .text_color(c.card)
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .font_weight(FontWeight::MEDIUM)
@@ -451,6 +445,11 @@ impl CastApp {
             .svg_renderer()
             .render_single_frame(include_bytes!("../../assets/cast.svg"), 2.0)
             .ok();
+        let theme_choice = if start_tasks {
+            load_theme_choice()
+        } else {
+            ThemeChoice::System
+        };
         let mut app = Self {
             hub,
             net,
@@ -472,14 +471,44 @@ impl CastApp {
             },
             page: Page::Home,
             sidebar_collapsed: false,
+            theme_choice,
+            _appearance_subscription: None,
         };
         if start_tasks {
+            apply_theme(theme_choice, Some(window), cx);
+            app._appearance_subscription =
+                Some(cx.observe_window_appearance(window, |this, window, cx| {
+                    if this.theme_choice == ThemeChoice::System {
+                        apply_theme(ThemeChoice::System, Some(window), cx);
+                        cx.notify();
+                    }
+                }));
             app.sync_tray();
             app.start_polling(window, cx);
             app.start_tray_actions(window, cx);
             app.auto_start_service(window, cx);
+            if cfg.silent_start {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    this.update_in(cx, |_, window, _| window.minimize_window())
+                        .ok();
+                })
+                .detach();
+            }
         }
         app
+    }
+
+    fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_choice == choice {
+            return;
+        }
+        self.theme_choice = choice;
+        apply_theme(choice, Some(window), cx);
+        save_theme_choice(choice);
+        cx.notify();
     }
 
     fn start_polling(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -773,6 +802,10 @@ impl CastApp {
         if self.receiver_pending(tag).is_some() {
             return;
         }
+        if enabled && self.miracast_blocked(tag) {
+            self.toast_warning("未检测到无线网卡，Miracast 无法开启", window, cx);
+            return;
+        }
         let verb = if enabled { "enable" } else { "disable" };
         let label = match tag {
             "airplay" => "AirPlay",
@@ -848,6 +881,46 @@ impl CastApp {
                 "已显示分辨率与帧率".into()
             } else {
                 "已关闭分辨率与帧率显示".into()
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn set_autostart(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status.as_ref().map(|status| status.config.autostart) == Some(on) {
+            return;
+        }
+        self.run_commands(
+            vec![format!("set autostart {}", if on { "on" } else { "off" })],
+            Some(if on {
+                "已开启开机启动".into()
+            } else {
+                "已关闭开机启动".into()
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn set_silent_start(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .status
+            .as_ref()
+            .map(|status| status.config.silent_start)
+            == Some(on)
+        {
+            return;
+        }
+        self.run_commands(
+            vec![format!(
+                "set silent-start {}",
+                if on { "on" } else { "off" }
+            )],
+            Some(if on {
+                "已开启静默启动".into()
+            } else {
+                "已关闭静默启动".into()
             }),
             window,
             cx,
@@ -1045,10 +1118,10 @@ impl CastApp {
         cx.notify();
     }
 
-    fn title_bar(&self) -> AnyElement {
+    fn title_bar(&self, c: &Palette) -> AnyElement {
         TitleBar::new()
-            .bg(rgb(CARD))
-            .border_color(rgb(BORDER))
+            .bg(c.card)
+            .border_color(c.border)
             .on_close_window(|_, _, cx| cx.quit())
             .child(
                 div()
@@ -1059,13 +1132,13 @@ impl CastApp {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("投屏中心"),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(c.muted)
                             .child("AirPlay · DLNA · Miracast"),
                     ),
             )
@@ -1073,6 +1146,7 @@ impl CastApp {
     }
 
     fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let target_width = if self.sidebar_collapsed {
             px(SIDEBAR_COLLAPSED_WIDTH)
         } else {
@@ -1095,13 +1169,13 @@ impl CastApp {
                 .w(px(34.))
                 .h(px(34.))
                 .rounded(px(10.))
-                .bg(rgb(BLUE))
+                .bg(c.blue)
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(16.))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(c.on_accent)
                 .child("投")
                 .into_any_element(),
         };
@@ -1148,14 +1222,14 @@ impl CastApp {
                             .line_height(px(18.))
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("投屏中心"),
                     )
                     .child(
                         div()
                             .line_height(px(13.))
                             .text_size(px(10.))
-                            .text_color(rgb(MUTED))
+                            .text_color(c.muted)
                             .child("Cast Hub"),
                     ),
             );
@@ -1171,7 +1245,7 @@ impl CastApp {
                     .left_0()
                     .w(px(18.))
                     .h(px(18.))
-                    .text_color(rgb(0x4b5563))
+                    .text_color(c.body)
                     .opacity(1. - reveal),
             )
             .child(
@@ -1181,7 +1255,7 @@ impl CastApp {
                     .left_0()
                     .w(px(18.))
                     .h(px(18.))
-                    .text_color(rgb(0x4b5563))
+                    .text_color(c.body)
                     .opacity(reveal),
             );
 
@@ -1202,8 +1276,8 @@ impl CastApp {
             .overflow_hidden()
             .cursor_pointer()
             .text_size(px(13.))
-            .text_color(rgb(0x4b5563))
-            .hover(|this| this.bg(rgb(0xf5f7fb)).text_color(rgb(TEXT)))
+            .text_color(c.body)
+            .hover(|this| this.bg(c.hover).text_color(c.text))
             .when(self.sidebar_collapsed, |this| {
                 this.tooltip(|_window, cx| {
                     cx.new(|_| SidebarTooltip {
@@ -1244,16 +1318,16 @@ impl CastApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .child(
                 div()
                     .flex_shrink_0()
                     .w(px(SIDEBAR_WIDTH))
                     .h(px(64.))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(c.border)
                     .flex()
                     .items_center()
                     .child(brand),
@@ -1282,19 +1356,17 @@ impl CastApp {
                     .w(px(SIDEBAR_WIDTH))
                     .p(px(12.))
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(c.border)
                     .child(toggle),
             )
             .into_any_element()
     }
 
     fn nav_item(&self, page: Page, reveal: f32, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let active = self.page == page;
-        let fg = if active { BLUE } else { 0x4b5563 };
-        let icon = Icon::new(page.icon())
-            .w(px(18.))
-            .h(px(18.))
-            .text_color(rgb(fg));
+        let fg = if active { c.blue } else { c.body };
+        let icon = Icon::new(page.icon()).w(px(18.)).h(px(18.)).text_color(fg);
         let id = SharedString::from(format!("nav-{}", page.id()));
         let width = px(40. + reveal * (SIDEBAR_WIDTH - 24. - 40.));
 
@@ -1310,12 +1382,12 @@ impl CastApp {
             .overflow_hidden()
             .cursor_pointer()
             .text_size(px(13.))
-            .text_color(rgb(fg))
+            .text_color(fg)
             .when(active, |this| {
-                this.bg(rgb(BLUE_SOFT)).font_weight(FontWeight::SEMIBOLD)
+                this.bg(c.blue_soft).font_weight(FontWeight::SEMIBOLD)
             })
             .when(!active, |this| {
-                this.hover(|this| this.bg(rgb(0xf5f7fb)).text_color(rgb(TEXT)))
+                this.hover(|this| this.bg(c.hover).text_color(c.text))
             })
             .when(self.sidebar_collapsed, |this| {
                 this.tooltip(move |_window, cx| {
@@ -1352,14 +1424,24 @@ impl CastApp {
             .into_any_element()
     }
 
-    fn page_header(&self) -> AnyElement {
-        let (summary, _) = self.status_summary();
-        let connected = self.connected();
+    fn page_header(&self, c: &Palette) -> AnyElement {
+        let (summary, detail) = self.status_summary();
+        let tone = if self.service_busy {
+            Tone::Info
+        } else if self.conn_error.is_some() {
+            Tone::Danger
+        } else if self.status.is_some() {
+            Tone::Success
+        } else {
+            Tone::Warning
+        };
+        let (badge_bg, badge_fg) = tone.colors(c);
 
         div()
             .flex()
             .items_center()
             .justify_between()
+            .gap_6()
             .px(px(24.))
             .pt(px(18.))
             .pb(px(14.))
@@ -1368,184 +1450,79 @@ impl CastApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .min_w_0()
                     .child(
                         div()
                             .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child(self.page.title()),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(c.muted)
                             .child(self.page.subtitle()),
                     ),
             )
             .child(
                 div()
-                    .id("pill")
+                    .id("status")
                     .test_support()
-                    .px_3()
-                    .py(px(5.))
-                    .rounded_full()
-                    .bg(rgb(if connected { GREEN_SOFT } else { RED_SOFT }))
-                    .text_size(px(12.))
-                    .text_color(rgb(if connected { GREEN } else { RED }))
-                    .child(summary),
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
+                    .flex_shrink_0()
+                    .child(
+                        chip_shell(badge_bg, badge_fg)
+                            .id("pill")
+                            .test_support()
+                            .gap(px(6.))
+                            .px_3()
+                            .py(px(4.))
+                            .child(div().size(px(6.)).rounded_full().bg(badge_fg))
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(320.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(c.muted)
+                            .child(detail),
+                    ),
             )
             .into_any_element()
     }
 
-    fn status_card(&self) -> AnyElement {
-        let (summary, detail) = self.status_summary();
-        let connected = self.connected();
-        let enabled = RECEIVERS
-            .iter()
-            .filter(|card| {
-                self.receiver(card.tag)
-                    .map(|receiver| receiver.enabled)
-                    .unwrap_or(false)
-            })
-            .count();
-        let total = RECEIVERS.len();
-        let percent = enabled as f32 / total as f32 * 100.;
-        let device_name = self
-            .status
-            .as_ref()
-            .map(|s| s.config.name.clone())
-            .unwrap_or_else(|| "cast-hub 未运行".to_string());
-        let owner = self
-            .status
-            .as_ref()
-            .map(|s| owner_label(&s.owner).to_string())
-            .filter(|owner| !owner.is_empty())
-            .unwrap_or_else(|| "无".to_string());
-        let net_mode = self
-            .net_status
-            .as_ref()
-            .map(|status| status.mode.as_str())
-            .unwrap_or_default();
-        let status_tag = if self.service_busy {
-            Tag::info().child("正在启动")
-        } else if connected {
-            Tag::success().child("服务在线")
-        } else if self.conn_error.is_some() {
-            Tag::danger().child("服务未运行")
-        } else {
-            Tag::warning().child("正在连接")
-        };
-        let net_tag = match net_mode {
-            netmode::MODE_WIFI => Tag::info().child("Wi-Fi 上网"),
-            netmode::MODE_MIRACAST => Tag::success().child("Miracast 投屏"),
-            netmode::MODE_CONFLICT => Tag::danger().child("网络冲突"),
-            _ => Tag::secondary().child("检测中"),
-        };
+    fn home_alerts(&self) -> Option<AnyElement> {
+        let detail = self.conn_error.clone();
+        let net_conflict = self.net_status.as_ref().map(|status| status.mode.as_str())
+            == Some(netmode::MODE_CONFLICT);
+        if detail.is_none() && !net_conflict {
+            return None;
+        }
 
-        GroupBox::new()
-            .id("home-status")
-            .title(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child("运行状态"),
-                    )
-                    .child(status_tag),
-            )
-            .p_4()
-            .gap_2()
-            .bg(rgb(CARD))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("status")
-                                    .test_support()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(summary),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(detail.clone()),
-                            ),
-                    )
-                    .child(
-                        DescriptionList::horizontal()
-                            .columns(2)
-                            .bordered(false)
-                            .label_width(px(80.))
-                            .item("设备名称", device_name, 1)
-                            .item("投屏源", owner, 1)
-                            .item(
-                                "网络模式",
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .child(net_tag)
-                                    .into_any_element(),
-                                1,
-                            )
-                            .item("接收端", format!("{enabled}/{total} 已开启"), 1),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div().flex_1().child(
-                                    Progress::new("home-receivers-progress")
-                                        .value(percent)
-                                        .color(rgb(if enabled == total { GREEN } else { BLUE })),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
-                                    .child(format!("{enabled}/{total}")),
-                            ),
-                    )
-                    .when(self.conn_error.is_some(), |this| {
-                        this.child(
-                            Alert::error("home-hub-alert", detail).title("无法连接 cast-hub"),
-                        )
-                    })
-                    .when(net_mode == netmode::MODE_CONFLICT, |this| {
-                        this.child(
-                            Alert::warning(
-                                "home-net-alert",
-                                "当前无线网卡处于冲突状态，请到网络模式页处理",
-                            )
-                            .title("网络模式冲突"),
-                        )
-                    }),
-            )
-            .into_any_element()
+        let mut alerts = div().flex().flex_col().gap_2();
+        if let Some(detail) = detail {
+            alerts =
+                alerts.child(Alert::error("home-hub-alert", detail).title("无法连接 cast-hub"));
+        }
+        if net_conflict {
+            alerts = alerts.child(
+                Alert::warning(
+                    "home-net-alert",
+                    "当前无线网卡处于冲突状态，请到网络模式页处理",
+                )
+                .title("网络模式冲突"),
+            );
+        }
+        Some(alerts.into_any_element())
     }
 
     fn quick_receivers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let connected = self.connected();
         let rows = RECEIVERS
             .iter()
@@ -1554,17 +1531,25 @@ impl CastApp {
                 let enabled = receiver.map(|r| r.enabled).unwrap_or(false);
                 let is_owner = receiver.map(|r| r.owner).unwrap_or(false);
                 let pending = self.receiver_pending(card.tag);
-                let checked = pending.unwrap_or(enabled);
-                let state_tag = if let Some(target) = pending {
-                    receiver_busy_chip(card.tag, target)
-                } else if !enabled {
-                    Tag::secondary().child("已关闭").into_any_element()
-                } else if is_owner {
-                    Tag::success().child("投屏中").into_any_element()
-                } else if receiver.map(|r| r.state == "suspended").unwrap_or(false) {
-                    Tag::warning().child("已暂停").into_any_element()
+                let blocked = self.miracast_blocked(card.tag);
+                let checked = pending.unwrap_or(if blocked { false } else { enabled });
+                let hint = if blocked {
+                    "需要无线网卡才能开启"
                 } else {
-                    Tag::info().child("待连接").into_any_element()
+                    card.hint
+                };
+                let state_tag = if let Some(target) = pending {
+                    receiver_busy_chip(card.tag, target, &c)
+                } else if blocked {
+                    status_chip(Tone::Warning, "无网卡", &c)
+                } else if !enabled {
+                    status_chip(Tone::Neutral, "已关闭", &c)
+                } else if is_owner {
+                    status_chip(Tone::Success, "投屏中", &c)
+                } else if receiver.map(|r| r.state == "suspended").unwrap_or(false) {
+                    status_chip(Tone::Warning, "已暂停", &c)
+                } else {
+                    status_chip(Tone::Info, "待连接", &c)
                 };
 
                 div()
@@ -1604,8 +1589,8 @@ impl CastApp {
                                         div()
                                             .text_size(px(11.))
                                             .line_height(px(16.))
-                                            .text_color(rgb(MUTED))
-                                            .child(card.hint),
+                                            .text_color(c.muted)
+                                            .child(hint),
                                     ),
                             ),
                     )
@@ -1614,10 +1599,11 @@ impl CastApp {
                             card.id,
                             checked,
                             pending.is_some(),
-                            !connected,
+                            !connected || blocked,
                             cx.listener(move |this, checked, window, cx| {
                                 this.set_receiver(card.tag, *checked, window, cx);
                             }),
+                            &c,
                         ),
                     ))
                     .into_any_element()
@@ -1636,40 +1622,47 @@ impl CastApp {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("接收端快捷开关"),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(c.muted)
                             .child("详细状态见「接收端」"),
                     ),
             )
             .p_4()
             .gap_2()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .rounded(px(14.))
             .child(div().flex().flex_col().gap_1().children(rows))
             .into_any_element()
     }
 
     fn quick_network(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let net = self.net_status.clone();
         let net_title = network_title(net.as_ref());
-        let net_detail = net
+        let net_hint = network_hint(net.as_ref());
+        let iface = net
             .as_ref()
-            .map(netmode::Status::display_text)
-            .unwrap_or_else(|| "等待 cast-netmode 状态".to_string());
+            .map(|status| status.interface.clone())
+            .unwrap_or_default();
+        let p2pd_active = net
+            .as_ref()
+            .map(|status| status.p2pd_active)
+            .unwrap_or(false);
         let net_mode = net.as_ref().map(|s| s.mode.clone()).unwrap_or_default();
         let net_available = net.is_some();
         let net_tag = match net_mode.as_str() {
-            netmode::MODE_WIFI => Tag::info().child("Wi-Fi 上网"),
-            netmode::MODE_MIRACAST => Tag::success().child("Miracast 投屏"),
-            netmode::MODE_CONFLICT => Tag::danger().child("冲突"),
-            _ => Tag::secondary().child("检测中"),
+            netmode::MODE_WIFI => status_chip(Tone::Info, "Wi-Fi 上网", &c),
+            netmode::MODE_MIRACAST => status_chip(Tone::Success, "Miracast 投屏", &c),
+            netmode::MODE_CONFLICT => status_chip(Tone::Danger, "冲突", &c),
+            netmode::MODE_UNKNOWN => status_chip(Tone::Danger, "无网卡", &c),
+            _ => status_chip(Tone::Neutral, "检测中", &c),
         };
 
         GroupBox::new()
@@ -1684,16 +1677,16 @@ impl CastApp {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("网络模式"),
                     )
                     .child(net_tag),
             )
             .p_4()
             .gap_2()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .rounded(px(14.))
             .child(
                 div()
@@ -1718,8 +1711,9 @@ impl CastApp {
                                 div()
                                     .text_size(px(11.))
                                     .line_height(px(16.))
-                                    .text_color(rgb(MUTED))
-                                    .child(net_detail),
+                                    .text_color(c.muted)
+                                    .truncate()
+                                    .child(net_hint),
                             ),
                     )
                     .child(
@@ -1749,6 +1743,7 @@ impl CastApp {
                                     .disabled(
                                         !net_available
                                             || self.net_busy
+                                            || self.wireless_missing()
                                             || net_mode == netmode::MODE_MIRACAST,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1757,11 +1752,38 @@ impl CastApp {
                             ),
                     ),
             )
-            .footer("更多网络信息请打开左侧「网络模式」")
+            .child(
+                StatusBar::new()
+                    .px(px(0.))
+                    .py(px(6.))
+                    .bg(c.card)
+                    .border_color(c.border)
+                    .left(if iface.is_empty() {
+                        status_metric("网卡", "未检测到", Tone::Danger, &c)
+                    } else {
+                        status_metric("网卡", iface, Tone::Neutral, &c)
+                    })
+                    .right(status_metric(
+                        "cast-p2pd",
+                        if p2pd_active {
+                            "运行中"
+                        } else {
+                            "未运行"
+                        },
+                        if p2pd_active {
+                            Tone::Success
+                        } else {
+                            Tone::Neutral
+                        },
+                        &c,
+                    ))
+                    .right(div().text_color(c.muted).child("详情见「网络模式」")),
+            )
             .into_any_element()
     }
 
     fn bottom_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         div()
             .flex()
             .flex_shrink_0()
@@ -1772,13 +1794,13 @@ impl CastApp {
             .gap_4()
             .px(px(24.))
             .py(px(12.))
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(c.muted)
                     .child("设备设置、运行日志等更多功能在左侧菜单中"),
             )
             .child(
@@ -1822,6 +1844,7 @@ impl CastApp {
     }
 
     fn receiver_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let connected = self.connected();
         let mut cards = Vec::new();
         for card in RECEIVERS {
@@ -1829,8 +1852,23 @@ impl CastApp {
             let enabled = receiver.map(|r| r.enabled).unwrap_or(false);
             let is_owner = receiver.map(|r| r.owner).unwrap_or(false);
             let pending = self.receiver_pending(card.tag);
-            let checked = pending.unwrap_or(enabled);
-            let (fg, soft) = state_color(receiver);
+            let blocked = self.miracast_blocked(card.tag);
+            let checked = pending.unwrap_or(if blocked { false } else { enabled });
+            let tone = if blocked {
+                Tone::Warning
+            } else {
+                state_tone(receiver)
+            };
+            let state_label = if blocked {
+                "无网卡"
+            } else {
+                state_text(receiver)
+            };
+            let hint = if blocked {
+                "需要无线网卡才能开启"
+            } else {
+                card.hint
+            };
             cards.push(
                 div()
                     .flex()
@@ -1838,9 +1876,9 @@ impl CastApp {
                     .gap_3()
                     .flex_1()
                     .p_4()
-                    .bg(rgb(CARD))
+                    .bg(c.card)
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(c.border)
                     .rounded(px(14.))
                     .child(
                         div()
@@ -1863,7 +1901,7 @@ impl CastApp {
                                         div()
                                             .text_size(px(16.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT))
+                                            .text_color(c.text)
                                             .child(card.title),
                                     ),
                             )
@@ -1871,18 +1909,19 @@ impl CastApp {
                                 card.id,
                                 checked,
                                 pending.is_some(),
-                                !connected,
+                                !connected || blocked,
                                 cx.listener(move |this, checked, window, cx| {
                                     this.set_receiver(card.tag, *checked, window, cx);
                                 }),
+                                &c,
                             )),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .line_height(px(18.))
-                            .text_color(rgb(MUTED))
-                            .child(card.hint),
+                            .text_color(c.muted)
+                            .child(hint),
                     )
                     .child(
                         div()
@@ -1890,25 +1929,16 @@ impl CastApp {
                             .items_center()
                             .gap_2()
                             .when_some(pending, |this, target| {
-                                this.child(receiver_busy_chip(card.tag, target))
+                                this.child(receiver_busy_chip(card.tag, target, &c))
                             })
                             .when(pending.is_none(), |this| {
-                                this.child(
-                                    div()
-                                        .px_2()
-                                        .py(px(2.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(soft))
-                                        .text_size(px(12.))
-                                        .text_color(rgb(fg))
-                                        .child(state_text(receiver)),
-                                )
+                                this.child(status_chip(tone, state_label, &c))
                             })
                             .when(is_owner && pending.is_none(), |this| {
                                 this.child(
                                     div()
                                         .text_size(px(12.))
-                                        .text_color(rgb(GREEN))
+                                        .text_color(c.green)
                                         .child("← 当前投屏"),
                                 )
                             }),
@@ -1920,6 +1950,7 @@ impl CastApp {
     }
 
     fn window_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let connected = self.connected();
         let cfg = self.status.as_ref().map(|status| &status.config);
         let default_fullscreen = cfg.map(|cfg| cfg.default_fullscreen).unwrap_or(false);
@@ -1929,9 +1960,9 @@ impl CastApp {
             "跟随全局的接收端将以窗口模式打开"
         };
         let default_tag = if default_fullscreen {
-            Tag::success().child("全屏")
+            status_chip(Tone::Success, "全屏", &c)
         } else {
-            Tag::secondary().child("窗口")
+            status_chip(Tone::Neutral, "窗口", &c)
         };
 
         let mut rows = Vec::new();
@@ -2007,11 +2038,11 @@ impl CastApp {
                                         div()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(TEXT))
+                                            .text_color(c.text)
                                             .child(card.title),
                                     )
                                     .child(
-                                        div().text_size(px(11.)).text_color(rgb(MUTED)).child(hint),
+                                        div().text_size(px(11.)).text_color(c.muted).child(hint),
                                     ),
                             ),
                     )
@@ -2031,16 +2062,16 @@ impl CastApp {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("投屏窗口"),
                     )
                     .child(default_tag),
             )
             .p_4()
             .gap_2()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .rounded(px(14.))
             .child(
                 div()
@@ -2059,14 +2090,14 @@ impl CastApp {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(TEXT))
+                                    .text_color(c.text)
                                     .child("默认全屏打开"),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .line_height(px(16.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(c.muted)
                                     .child(default_detail),
                             ),
                     )
@@ -2079,13 +2110,13 @@ impl CastApp {
                             })),
                     ),
             )
-            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(div().h(px(1.)).bg(c.border))
             .child(div().flex().flex_col().children(rows))
             .child(
                 div()
                     .text_size(px(11.))
                     .line_height(px(16.))
-                    .text_color(rgb(MUTED))
+                    .text_color(c.muted)
                     .child(
                         "修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 于下一次投屏生效",
                     ),
@@ -2094,6 +2125,7 @@ impl CastApp {
     }
 
     fn net_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let net = self.net_status.clone();
         let net_title = network_title(net.as_ref());
         let net_detail = net
@@ -2109,9 +2141,9 @@ impl CastApp {
             .flex_col()
             .gap_3()
             .p_4()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .rounded(px(14.))
             .child(
                 div()
@@ -2122,21 +2154,16 @@ impl CastApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child(net_title),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(net_path),
-                    ),
+                    .child(div().text_size(px(11.)).text_color(c.muted).child(net_path)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .line_height(px(19.))
-                    .text_color(rgb(MUTED))
+                    .text_color(c.muted)
                     .child(net_detail),
             )
             .child(
@@ -2161,6 +2188,7 @@ impl CastApp {
                             .disabled(
                                 !net_available
                                     || self.net_busy
+                                    || self.wireless_missing()
                                     || net_mode == netmode::MODE_MIRACAST,
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2172,12 +2200,38 @@ impl CastApp {
     }
 
     fn settings_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let connected = self.connected();
         let debug_overlay = self
             .status
             .as_ref()
             .map(|status| status.config.debug_overlay)
             .unwrap_or(true);
+        let autostart = self
+            .status
+            .as_ref()
+            .map(|status| status.config.autostart)
+            .unwrap_or(false);
+        let silent_start = self
+            .status
+            .as_ref()
+            .map(|status| status.config.silent_start)
+            .unwrap_or(false);
+
+        let mut theme_buttons = Vec::new();
+        for choice in ThemeChoice::ALL {
+            let button = Button::new(SharedString::from(format!("theme-{}", choice.as_str())))
+                .label(choice.label())
+                .compact()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_theme(choice, window, cx);
+                }));
+            theme_buttons.push(if self.theme_choice == choice {
+                button.primary()
+            } else {
+                button.secondary()
+            });
+        }
 
         div()
             .flex()
@@ -2185,10 +2239,12 @@ impl CastApp {
             .gap_8()
             .child(settings_section(
                 "设备",
+                &c,
                 vec![
                     settings_control_row(
                         "设备名称",
                         "会显示在其他设备的投屏列表中",
+                        &c,
                         div()
                             .flex_shrink_0()
                             .w(px(280.))
@@ -2202,6 +2258,7 @@ impl CastApp {
                     settings_control_row(
                         "DLNA 端口",
                         "DLNA 接收端监听端口，默认 49494",
+                        &c,
                         div()
                             .flex_shrink_0()
                             .w(px(140.))
@@ -2215,7 +2272,8 @@ impl CastApp {
                 ],
             ))
             .child(settings_section(
-                "调试",
+                "启动",
+                &c,
                 vec![
                     div()
                         .flex()
@@ -2232,13 +2290,87 @@ impl CastApp {
                                     div()
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(c.text)
+                                        .child("开机自动启动"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(c.muted)
+                                        .child("登录桌面后自动启动投屏中心（接收服务随之启动）"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("autostart")
+                                .checked(autostart)
+                                .disabled(!connected)
+                                .on_click(cx.listener(|this, checked, window, cx| {
+                                    this.set_autostart(*checked, window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text)
+                                        .child("静默启动"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(c.muted)
+                                        .child("启动时最小化到系统托盘，不弹出主窗口"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("silent-start")
+                                .checked(silent_start)
+                                .disabled(!connected)
+                                .on_click(cx.listener(|this, checked, window, cx| {
+                                    this.set_silent_start(*checked, window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                ],
+            ))
+            .child(settings_section(
+                "调试",
+                &c,
+                vec![
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c.text)
                                         .child("显示分辨率与帧率"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(c.muted)
                                         .child("投屏画面左下角显示分辨率、右下角显示帧率（绿色）；正在投屏时在本次结束后生效"),
                                 ),
                         )
@@ -2255,6 +2387,7 @@ impl CastApp {
             ))
             .child(settings_section(
                 "应用",
+                &c,
                 vec![
                     div()
                         .flex()
@@ -2271,13 +2404,13 @@ impl CastApp {
                                     div()
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(TEXT))
+                                        .text_color(c.text)
                                         .child("保存设置"),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
-                                        .text_color(rgb(MUTED))
+                                        .text_color(c.muted)
                                         .child("修改名称或端口会重启对应接收端，正在投屏会断开"),
                                 ),
                         )
@@ -2293,10 +2426,27 @@ impl CastApp {
                         .into_any_element(),
                 ],
             ))
+            .child(settings_section(
+                "外观",
+                &c,
+                vec![settings_control_row(
+                    "主题",
+                    "跟随系统外观，或固定使用浅色 / 深色",
+                    &c,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_shrink_0()
+                        .children(theme_buttons)
+                        .into_any_element(),
+                )],
+            ))
             .into_any_element()
     }
 
     fn logs_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = Palette::get(cx);
         let logs = if self.logs.is_empty() {
             "暂无日志".to_string()
         } else {
@@ -2308,9 +2458,9 @@ impl CastApp {
             .flex_col()
             .gap_2()
             .p_4()
-            .bg(rgb(CARD))
+            .bg(c.card)
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(c.border)
             .rounded(px(14.))
             .child(
                 div()
@@ -2321,7 +2471,7 @@ impl CastApp {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
+                            .text_color(c.text)
                             .child("运行日志"),
                     )
                     .child(
@@ -2337,7 +2487,7 @@ impl CastApp {
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(c.muted)
                                             .child("自动刷新"),
                                     )
                                     .child(
@@ -2370,13 +2520,13 @@ impl CastApp {
                     .w_full()
                     .p_3()
                     .rounded(px(10.))
-                    .bg(rgb(0x11151c))
+                    .bg(c.console_bg)
                     .overflow_y_scroll()
                     .child(
                         div()
                             .text_size(px(11.))
                             .line_height(px(17.))
-                            .text_color(rgb(0xc9d4e3))
+                            .text_color(c.console_text)
                             .child(logs),
                     ),
             )
@@ -2389,7 +2539,7 @@ impl CastApp {
                 .flex()
                 .flex_col()
                 .gap_4()
-                .child(self.status_card())
+                .when_some(self.home_alerts(), |this, alerts| this.child(alerts))
                 .child(self.quick_receivers(cx))
                 .child(self.quick_network(cx))
                 .into_any_element(),
@@ -2397,6 +2547,7 @@ impl CastApp {
                 .flex()
                 .flex_col()
                 .gap_4()
+                .when_some(self.wireless_alert(), |this, alert| this.child(alert))
                 .child(self.receiver_cards(cx))
                 .child(self.window_card(cx))
                 .into_any_element(),
@@ -2423,6 +2574,31 @@ impl CastApp {
 
     fn connected(&self) -> bool {
         self.status.is_some()
+    }
+
+    /// 网卡探测完成但没有找到任何无线网卡（区别于「还没探测」）。
+    fn wireless_missing(&self) -> bool {
+        self.net_status
+            .as_ref()
+            .is_some_and(|status| status.mode == netmode::MODE_UNKNOWN)
+    }
+
+    fn miracast_blocked(&self, tag: &str) -> bool {
+        tag == config::MIRACAST && self.wireless_missing()
+    }
+
+    fn wireless_alert(&self) -> Option<AnyElement> {
+        if !self.wireless_missing() {
+            return None;
+        }
+        Some(
+            Alert::warning(
+                "receivers-no-wifi",
+                "未检测到无线网卡，Miracast 接收端无法开启。请接入无线网卡或检查驱动后重试。",
+            )
+            .title("Miracast 不可用")
+            .into_any_element(),
+        )
     }
 
     fn receiver(&self, tag: &str) -> Option<&ReceiverStatus> {
@@ -2462,7 +2638,21 @@ fn network_title(status: Option<&netmode::Status>) -> &'static str {
         Some(netmode::MODE_MIRACAST) => "Miracast 投屏模式",
         Some(netmode::MODE_MIRACAST_STOPPED) => "Miracast 已停止",
         Some(netmode::MODE_CONFLICT) => "网络模式冲突",
+        Some(netmode::MODE_UNKNOWN) => "未检测到无线网卡",
         _ => "正在检测无线网卡",
+    }
+}
+
+/// 网络卡片的一句话说明，细节交给状态栏徽标与「网络模式」页。
+fn network_hint(status: Option<&netmode::Status>) -> &'static str {
+    match status.map(|status| status.mode.as_str()) {
+        Some(netmode::MODE_WIFI) => "无线网卡已交还 NetworkManager",
+        Some(netmode::MODE_MIRACAST) => "无线网卡由 cast-p2pd 独占",
+        Some(netmode::MODE_MIRACAST_STOPPED) => "cast-p2pd 未运行，Miracast 暂不可用",
+        Some(netmode::MODE_CONFLICT) => "cast-p2pd 与 NetworkManager 冲突",
+        Some(netmode::MODE_UNKNOWN) => "接入无线网卡后即可使用投屏",
+        Some(_) => "正在读取网络状态",
+        None => "正在读取网络状态",
     }
 }
 
@@ -2478,13 +2668,78 @@ fn state_text(receiver: Option<&ReceiverStatus>) -> &'static str {
     }
 }
 
-fn state_color(receiver: Option<&ReceiverStatus>) -> (u32, u32) {
-    match receiver {
-        Some(r) if !r.enabled => (MUTED, 0xf0f2f5),
-        Some(r) if r.state == "casting" => (GREEN, GREEN_SOFT),
-        Some(r) if r.state == "suspended" => (0xb98218, 0xfdf3df),
-        _ => (BLUE, BLUE_SOFT),
+/// 状态色的语义分组：浅色/深色下都从调色板取成对的「底色 + 前景色」。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Success,
+    Danger,
+    Warning,
+    Info,
+    Neutral,
+}
+
+impl Tone {
+    fn colors(self, c: &Palette) -> (Hsla, Hsla) {
+        match self {
+            Tone::Success => (c.green_soft, c.green),
+            Tone::Danger => (c.red_soft, c.red),
+            Tone::Warning => (c.yellow_soft, c.yellow),
+            Tone::Info => (c.blue_soft, c.blue),
+            Tone::Neutral => (c.neutral_soft, c.body),
+        }
     }
+}
+
+fn state_tone(receiver: Option<&ReceiverStatus>) -> Tone {
+    match receiver {
+        Some(r) if !r.enabled => Tone::Neutral,
+        Some(r) if r.state == "casting" => Tone::Success,
+        Some(r) if r.state == "suspended" => Tone::Warning,
+        _ => Tone::Info,
+    }
+}
+
+/// 状态胶囊的公共外壳：柔和底色 + 高对比前景色，圆角胶囊。
+fn chip_shell(bg: Hsla, fg: Hsla) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .px_2()
+        .py(px(2.))
+        .rounded_full()
+        .bg(bg)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+}
+
+fn status_chip(tone: Tone, label: impl Into<SharedString>, c: &Palette) -> AnyElement {
+    let (bg, fg) = tone.colors(c);
+    chip_shell(bg, fg).child(label.into()).into_any_element()
+}
+
+/// 状态栏里的「指标」项：小圆点 + 名称 + 状态值，用来替代成段文字。
+fn status_metric(
+    label: &'static str,
+    value: impl Into<SharedString>,
+    tone: Tone,
+    c: &Palette,
+) -> AnyElement {
+    let (_, fg) = tone.colors(c);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(fg))
+        .child(div().text_color(c.muted).child(label))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(value.into()),
+        )
+        .into_any_element()
 }
 
 fn receiver_index(tag: &str) -> Option<usize> {
@@ -2497,6 +2752,7 @@ fn receiver_toggle(
     busy: bool,
     disabled: bool,
     on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    c: &Palette,
 ) -> AnyElement {
     div()
         .relative()
@@ -2525,35 +2781,19 @@ fn receiver_toggle(
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(rgb(BLUE_SOFT))
-                    .child(
-                        Spinner::new()
-                            .with_size(Size::Small)
-                            .color(rgb(BLUE).into()),
-                    ),
+                    .bg(c.blue_soft)
+                    .child(Spinner::new().with_size(Size::Small).color(c.blue)),
             )
         })
         .into_any_element()
 }
 
-fn receiver_busy_chip(tag: &'static str, target: bool) -> AnyElement {
-    div()
+fn receiver_busy_chip(tag: &'static str, target: bool, c: &Palette) -> AnyElement {
+    chip_shell(c.blue_soft, c.blue)
         .id(SharedString::from(format!("receiver-busy-{tag}")))
         .test_support()
-        .flex()
-        .items_center()
         .gap_1()
-        .px_2()
-        .py(px(2.))
-        .rounded(px(6.))
-        .bg(rgb(BLUE_SOFT))
-        .text_size(px(12.))
-        .text_color(rgb(BLUE))
-        .child(
-            Spinner::new()
-                .with_size(Size::Small)
-                .color(rgb(BLUE).into()),
-        )
+        .child(Spinner::new().with_size(Size::Small).color(c.blue))
         .child(if target {
             "正在启用…"
         } else {
@@ -2562,7 +2802,7 @@ fn receiver_busy_chip(tag: &'static str, target: bool) -> AnyElement {
         .into_any_element()
 }
 
-fn settings_section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+fn settings_section(title: &'static str, c: &Palette, rows: Vec<AnyElement>) -> AnyElement {
     let count = rows.len();
 
     div()
@@ -2574,16 +2814,16 @@ fn settings_section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
                 .pl(px(4.))
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(MUTED))
+                .text_color(c.muted)
                 .child(title),
         )
         .child(
             div()
                 .flex()
                 .flex_col()
-                .bg(rgb(CARD))
+                .bg(c.card)
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(c.border)
                 .rounded(px(14.))
                 .overflow_hidden()
                 .children(rows.into_iter().enumerate().map(|(index, row)| {
@@ -2591,7 +2831,7 @@ fn settings_section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
                         .px_4()
                         .py(px(14.))
                         .when(index + 1 < count, |this| {
-                            this.border_b_1().border_color(rgb(BORDER))
+                            this.border_b_1().border_color(c.border)
                         })
                         .child(row)
                         .into_any_element()
@@ -2603,6 +2843,7 @@ fn settings_section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
 fn settings_control_row(
     title: &'static str,
     detail: &'static str,
+    c: &Palette,
     control: AnyElement,
 ) -> AnyElement {
     div()
@@ -2620,15 +2861,10 @@ fn settings_control_row(
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT))
+                        .text_color(c.text)
                         .child(title),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(MUTED))
-                        .child(detail),
-                ),
+                .child(div().text_size(px(12.)).text_color(c.muted).child(detail)),
         )
         .child(control)
         .into_any_element()
@@ -2637,14 +2873,15 @@ fn settings_control_row(
 impl Render for CastApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scroll_id = SharedString::from(format!("page-scroll-{}", self.page.id()));
+        let c = Palette::get(cx);
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .child(self.title_bar())
+            .bg(c.bg)
+            .text_color(c.text)
+            .child(self.title_bar(&c))
             .child(
                 div()
                     .flex_1()
@@ -2658,7 +2895,7 @@ impl Render for CastApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .child(self.page_header())
+                            .child(self.page_header(&c))
                             .child(
                                 div()
                                     .id(scroll_id)
@@ -2911,6 +3148,14 @@ mod tests {
                 "设置表单不应出现在首页"
             );
             assert!(window.try_find("logs").is_none(), "日志面板不应出现在首页");
+            assert!(
+                window.try_find("home-status").is_none(),
+                "首页不再单独展示运行状态卡片，状态收敛到右上角徽标"
+            );
+            assert!(
+                window.try_find("home-receivers-progress").is_none(),
+                "首页不再展示接收端进度条"
+            );
             assert_eq!(window.find("receiver-airplay").checked(), Some(true));
             assert_eq!(window.find("receiver-dlna").checked(), Some(true));
             assert_eq!(window.find("receiver-miracast").checked(), Some(true));
@@ -2929,6 +3174,9 @@ mod tests {
             assert!(window.try_find("settings-save").is_some());
             assert!(window.try_find("debug-overlay").is_some());
             assert_eq!(window.find("debug-overlay").checked(), Some(true));
+            for id in ["theme-system", "theme-light", "theme-dark"] {
+                assert!(window.try_find(id).is_some(), "缺少主题选项 {id}");
+            }
             assert!(window.try_find("logs").is_none(), "日志不属于设置页");
         })
         .unwrap();
@@ -3129,6 +3377,42 @@ mod tests {
         cx.update_window(handle.into(), |_, window, _| {
             assert_eq!(window.find("netmode-wifi").disabled(), Some(true));
             assert_eq!(window.find("netmode-miracast").disabled(), None);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn miracast_is_unavailable_without_wireless_nic(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub, net);
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_status(Ok(sample_status()), window, cx);
+                app.net_status = Some(MockNet::new(netmode::MODE_UNKNOWN).current());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("receiver-miracast").disabled(),
+                Some(true),
+                "无无线网卡时 Miracast 接收端开关应禁用"
+            );
+            assert_eq!(
+                window.find("receiver-miracast").checked(),
+                Some(false),
+                "无无线网卡时 Miracast 不应显示为已开启"
+            );
+            assert_eq!(
+                window.find("receiver-airplay").disabled(),
+                None,
+                "没有无线网卡不应影响 AirPlay"
+            );
+            assert_eq!(
+                window.find("netmode-miracast").disabled(),
+                Some(true),
+                "无无线网卡时不应允许切到 Miracast 模式"
+            );
         })
         .unwrap();
     }

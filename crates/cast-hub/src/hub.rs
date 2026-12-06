@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use cast_core::autostart;
 use cast_core::config::{AIRPLAY, Config, DLNA, MIRACAST, TAGS, WindowMode, is_tag};
 use cast_core::ipc::{ReceiverStatus, Status, hub_socket_path};
 use cast_core::logbus::LogBus;
@@ -98,6 +99,10 @@ impl Hub {
             &format!("设备名 {};同一时间只允许一个投屏", self.cfg.name),
         );
         self.miracast.start();
+        if let Err(err) = autostart::sync(self.cfg.autostart) {
+            self.log
+                .log("hub", &format!("同步开机启动项失败: {err}"));
+        }
         let listener = self.listen()?;
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
 
@@ -289,7 +294,7 @@ impl Hub {
             }
             "set" => {
                 if parts.len() < 3 {
-                    return "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off".into();
+                    return "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off".into();
                 }
                 match parts[1] {
                     "window-default" => {
@@ -348,6 +353,25 @@ impl Hub {
                             _ => return "ERR usage: set overlay on|off".into(),
                         };
                         match self.set_debug_overlay(on) {
+                            Ok(()) => "OK".into(),
+                            Err(err) => format!("ERR {err}"),
+                        }
+                    }
+                    "autostart" | "silent-start" => {
+                        if parts.len() != 3 {
+                            return format!("ERR usage: set {} on|off", parts[1]);
+                        }
+                        let on = match parts[2] {
+                            "on" => true,
+                            "off" => false,
+                            _ => return format!("ERR usage: set {} on|off", parts[1]),
+                        };
+                        let result = if parts[1] == "autostart" {
+                            self.set_autostart(on)
+                        } else {
+                            self.set_silent_start(on)
+                        };
+                        match result {
                             Ok(()) => "OK".into(),
                             Err(err) => format!("ERR {err}"),
                         }
@@ -537,6 +561,41 @@ impl Hub {
                 "画面调试信息: {}(AirPlay / DLNA 正在投屏时在本次结束后生效)",
                 if on { "开启" } else { "关闭" }
             ),
+        );
+        Ok(())
+    }
+
+    pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
+        if self.cfg.autostart == on {
+            return Ok(());
+        }
+        autostart::sync(on).map_err(|err| format!("写入开机启动项失败: {err}"))?;
+        self.cfg.autostart = on;
+        if let Err(err) = self.cfg.clone().save_to(&self.cfg_path) {
+            self.cfg.autostart = !on;
+            let _ = autostart::sync(!on);
+            return Err(err.to_string());
+        }
+        self.log.log(
+            "hub",
+            &format!("开机自动启动: {}", if on { "开启" } else { "关闭" }),
+        );
+        Ok(())
+    }
+
+    pub fn set_silent_start(&mut self, on: bool) -> Result<(), String> {
+        if self.cfg.silent_start == on {
+            return Ok(());
+        }
+        let previous = self.cfg.silent_start;
+        self.cfg.silent_start = on;
+        if let Err(err) = self.cfg.clone().save_to(&self.cfg_path) {
+            self.cfg.silent_start = previous;
+            return Err(err.to_string());
+        }
+        self.log.log(
+            "hub",
+            &format!("静默启动: {}", if on { "开启" } else { "关闭" }),
         );
         Ok(())
     }
@@ -780,7 +839,7 @@ mod tests {
         assert_eq!(h.cfg.name, "客厅");
         assert_eq!(
             h.dispatch("set name   "),
-            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off"
+            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off"
         );
         assert_eq!(h.dispatch("set dlna-port 50000"), "OK");
         assert_eq!(h.cfg.dlna_port, 50000);
@@ -806,6 +865,26 @@ mod tests {
         assert_eq!(
             h.dispatch("test-peer 1.2.3.4"),
             "ERR usage: test-peer IP PORT"
+        );
+        let _ = std::fs::remove_file(&h.cfg_path);
+    }
+
+    #[test]
+    fn dispatch_silent_start_and_autostart_usage() {
+        let mut h = test_hub();
+        assert_eq!(h.dispatch("set silent-start on"), "OK");
+        assert!(h.cfg.silent_start);
+        let saved = Config::load_from(&h.cfg_path).unwrap();
+        assert!(saved.silent_start);
+        assert_eq!(h.dispatch("set silent-start off"), "OK");
+        assert!(!h.cfg.silent_start);
+        assert_eq!(
+            h.dispatch("set silent-start bogus"),
+            "ERR usage: set silent-start on|off"
+        );
+        assert_eq!(
+            h.dispatch("set autostart bogus"),
+            "ERR usage: set autostart on|off"
         );
         let _ = std::fs::remove_file(&h.cfg_path);
     }
@@ -875,7 +954,7 @@ mod tests {
         );
         assert_eq!(
             h.dispatch("set overlay"),
-            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off"
+            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off"
         );
 
         assert_eq!(h.dispatch("set overlay on"), "OK");
