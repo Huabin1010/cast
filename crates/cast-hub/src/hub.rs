@@ -100,8 +100,7 @@ impl Hub {
         );
         self.miracast.start();
         if let Err(err) = autostart::sync(self.cfg.autostart) {
-            self.log
-                .log("hub", &format!("同步开机启动项失败: {err}"));
+            self.log.log("hub", &format!("同步开机启动项失败: {err}"));
         }
         let listener = self.listen()?;
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -668,12 +667,11 @@ pub fn uxplay_cmd(cfg: &Config) -> Vec<String> {
     cmd.extend(
         [
             "-hls",
+            "-avdec",
             "-vs",
-            "xvimagesink",
+            "ximagesink",
             "-fps",
             "60",
-            "-vsync",
-            "no",
             "-taper",
             "-p",
         ]
@@ -899,6 +897,8 @@ mod tests {
         let ux = uxplay_cmd(&cfg);
         assert_eq!(ux[0], "/usr/bin/stdbuf");
         assert!(ux.windows(2).any(|w| w == ["-n", "客厅"]));
+        assert!(ux.iter().any(|arg| arg == "-avdec"));
+        assert!(ux.windows(2).any(|w| w == ["-vs", "ximagesink"]));
         assert!(!ux.iter().any(|arg| arg == "-fs"));
         let gm = gmrender_cmd(&cfg);
         assert_eq!(gm[0], "/usr/local/bin/gmediarender");

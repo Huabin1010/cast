@@ -230,6 +230,11 @@ impl Child {
         if line.is_empty() || line.contains("audio progress") {
             return;
         }
+        // CAST_STATE lines drive the UI state machine and would otherwise flood
+        // the bus; the receiver logs are what tell us why a session stalled.
+        if !line.starts_with("CAST_STATE ") {
+            self.inner.log.log(&self.inner.tag, line);
+        }
         let cb = self
             .inner
             .on_line
@@ -461,6 +466,47 @@ mod tests {
         assert!(!child.start());
         assert!(!child.is_alive());
         assert!(log.lines(10).iter().any(|l| l.contains("启动失败")));
+    }
+
+    #[test]
+    fn child_forwards_receiver_output_to_log_bus() {
+        let (tx, rx) = mpsc::channel();
+        let log = logger();
+        let child = Child::new(
+            "airplay",
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'connection request from phone\\nCAST_STATE airplay connections=1\\n'"
+                    .into(),
+            ],
+            tx,
+            log.clone(),
+        );
+        assert!(child.start());
+        let ev = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(ev.kind, EventKind::Exit);
+        let mut lines = Vec::new();
+        for _ in 0..20 {
+            lines = log.lines(20);
+            if lines
+                .iter()
+                .any(|l| l.contains("connection request from phone"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("connection request from phone")),
+            "receiver log line missing: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("CAST_STATE")),
+            "state lines should stay out of the log bus: {lines:?}"
+        );
     }
 
     #[test]
