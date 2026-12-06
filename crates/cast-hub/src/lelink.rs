@@ -17,6 +17,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::player::MirrorPlayer;
 
+mod audio;
+use audio::{AudioGate, AudioSession};
+
 const CONTROL: u16 = 52266;
 const MIRROR: u16 = 7100;
 const MAX_CONTROL: usize = 32 * 1024;
@@ -189,13 +192,25 @@ impl Drop for Lelink {
 type Peer = (Ipv4Addr, Ipv4Addr);
 type Params = (Instant, FrameCipher);
 
+struct VideoStream {
+    peer: Peer,
+    socket: TcpStream,
+    decoded: bool,
+}
+
+#[derive(Default)]
+struct Media {
+    video: Option<VideoStream>,
+    audio: HashMap<Peer, Arc<AudioGate>>,
+}
+
 struct Server {
     state: Arc<WorkerState>,
     options: Arc<Options>,
     log: Arc<LogBus>,
     name: String,
     params: Mutex<HashMap<Peer, Params>>,
-    stream: Mutex<Option<(Peer, TcpStream)>>,
+    media: Mutex<Media>,
 }
 
 impl Server {
@@ -206,7 +221,7 @@ impl Server {
             log,
             name: service_name(&name).into(),
             params: Mutex::default(),
-            stream: Mutex::default(),
+            media: Mutex::default(),
         }
     }
 
@@ -294,10 +309,24 @@ impl Server {
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut reader = BufReader::new(socket);
         let mut idle = Duration::from_secs(3);
+        let mut announced_audio = false;
+        let mut audio: Option<AudioLease<'_>> = None;
         while !self.state.stop.load(Relaxed) {
             reader.get_ref().set_read_timeout(Some(idle))?;
-            if reader.fill_buf()?.is_empty() {
-                break;
+            match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && audio
+                        .as_ref()
+                        .is_some_and(|lease| lease.session.gate.video_ready()) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
             }
             let mut wire = RequestReader {
                 reader: &mut reader,
@@ -358,8 +387,9 @@ impl Server {
                         return req.reply(reader.get_mut(), "409 Conflict", "", "", &[]);
                     };
                     {
-                        let mut stream = self.stream.lock().unwrap();
-                        if stream.is_some() {
+                        let mut media = self.media.lock().unwrap();
+                        if media.video.is_some() {
+                            drop(media);
                             return req.reply(
                                 reader.get_mut(),
                                 "503 Service Unavailable",
@@ -368,7 +398,11 @@ impl Server {
                                 &[],
                             );
                         }
-                        *stream = Some((peer, reader.get_ref().try_clone()?));
+                        media.video = Some(VideoStream {
+                            peer,
+                            socket: reader.get_ref().try_clone()?,
+                            decoded: false,
+                        });
                     }
                     let _lease = StreamLease(self);
                     req.reply(reader.get_mut(), "200 OK", "", "", &[])?;
@@ -386,20 +420,55 @@ impl Server {
                     return Ok(());
                 }
                 ("TEARDOWN", _, true) => {
-                    self.params.lock().unwrap().remove(&peer);
-                    if let Some((_, socket)) = self
-                        .stream
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|(p, _)| *p == peer)
-                    {
-                        let _ = socket.shutdown(Shutdown::Both);
+                    let media = self.media.lock().unwrap();
+                    let owns_audio = match (audio.as_ref(), media.audio.get(&peer)) {
+                        (Some(lease), Some(gate)) => Arc::ptr_eq(gate, &lease.session.gate),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if owns_audio {
+                        if let Some(video) = media.video.as_ref().filter(|video| video.peer == peer)
+                        {
+                            let _ = video.socket.shutdown(Shutdown::Both);
+                        }
+                        self.params.lock().unwrap().remove(&peer);
                     }
+                    drop(media);
                     return req.reply(reader.get_mut(), "200 OK", "", "", &[]);
                 }
+                ("ANNOUNCE", _, true) => {
+                    audio = None;
+                    announced_audio = audio::supports_sdp(&body);
+                    ("200 OK", "", Vec::new())
+                }
                 ("SETUP", _, true) => {
-                    headers.push_str("Transport: RTP/AVP/UDP;unicast;mode=record;server_port=7101\r\nSession: 1\r\n");
+                    let use_udp = req.headers.get("transport").is_some_and(|value| {
+                        value
+                            .split(';')
+                            .next()
+                            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("RTP/AVP/UDP"))
+                    });
+                    audio = None;
+                    match AudioLease::new(self, peer, announced_audio && use_udp) {
+                        Ok(lease) => {
+                            headers = format!(
+                                "Transport: RTP/AVP/UDP;unicast;mode=record;server_port={}\r\nSession: 1\r\n",
+                                lease.session.port
+                            );
+                            audio = Some(lease);
+                            ("200 OK", "", Vec::new())
+                        }
+                        Err(err) => {
+                            self.log
+                                .log(LELINK, &format!("协商模拟电视音频失败: {err:#}"));
+                            ("503 Service Unavailable", "", Vec::new())
+                        }
+                    }
+                }
+                ("RECORD", _, true) => {
+                    if let Some(lease) = &audio {
+                        lease.session.gate.record();
+                    }
                     ("200 OK", "", Vec::new())
                 }
                 ("OPTIONS", _, true) => {
@@ -418,7 +487,7 @@ impl Server {
                         &serde_json::json!({"name": self.name, "leLinkTxt": fields(&self.name)}),
                     )?,
                 ),
-                ("ANNOUNCE" | "RECORD" | "SET_PARAMETER", _, true) => ("200 OK", "", Vec::new()),
+                ("SET_PARAMETER", _, true) => ("200 OK", "", Vec::new()),
                 _ => ("404 Not Found", "", Vec::new()),
             };
             req.reply(reader.get_mut(), status, content_type, &headers, &payload)?;
@@ -440,7 +509,14 @@ impl Server {
                 ensure!(!self.state.stop.load(Relaxed), "接收端已停止");
                 if let Some(player) = &player {
                     player.poll()?;
-                    if player.decoded() {
+                    if player.decoded() && !self.state.active.load(Relaxed) {
+                        let mut media = self.media.lock().unwrap();
+                        let video = media.video.as_mut().expect("video stream has a lease");
+                        video.decoded = true;
+                        let peer = video.peer;
+                        if let Some(gate) = media.audio.get(&peer) {
+                            gate.set_video_ready();
+                        }
                         self.state.active.store(true, Relaxed);
                     }
                 }
@@ -483,13 +559,59 @@ impl Server {
     }
 }
 
+struct AudioLease<'a> {
+    server: &'a Server,
+    peer: Peer,
+    session: AudioSession,
+}
+
+impl<'a> AudioLease<'a> {
+    fn new(server: &'a Server, peer: Peer, playable: bool) -> Result<Self> {
+        let session = AudioSession::new(peer, playable, server.log.clone())?;
+        let mut media = server.media.lock().unwrap();
+        if let Some(old) = media.audio.insert(peer, session.gate.clone()) {
+            old.stop();
+        }
+        if media
+            .video
+            .as_ref()
+            .is_some_and(|video| video.peer == peer && video.decoded)
+        {
+            session.gate.set_video_ready();
+        }
+        Ok(Self {
+            server,
+            peer,
+            session,
+        })
+    }
+}
+
+impl Drop for AudioLease<'_> {
+    fn drop(&mut self) {
+        let mut media = self.server.media.lock().unwrap();
+        self.session.gate.stop();
+        if media
+            .audio
+            .get(&self.peer)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.session.gate))
+        {
+            media.audio.remove(&self.peer);
+        }
+    }
+}
+
 struct StreamLease<'a>(&'a Server);
 
 impl Drop for StreamLease<'_> {
     fn drop(&mut self) {
-        let mut stream = self.0.stream.lock().unwrap();
+        let mut media = self.0.media.lock().unwrap();
+        if let Some(video) = media.video.take()
+            && let Some(gate) = media.audio.remove(&video.peer)
+        {
+            gate.stop();
+        }
         self.0.state.active.store(false, Relaxed);
-        *stream = None;
     }
 }
 
@@ -942,6 +1064,136 @@ mod tests {
         let mut frame = Vec::new();
         reader.read_to_end(&mut frame).unwrap();
         assert_eq!(frame, [0, 255]);
+    }
+
+    #[test]
+    fn rtsp_audio_port_is_reserved_and_released_on_teardown_or_eof() {
+        use std::net::UdpSocket;
+
+        let ip = Ipv4Addr::LOCALHOST;
+        let server = Server::new(
+            "test".into(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(LogBus::new(10, None)),
+        );
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        for teardown in [true, false] {
+            thread::scope(|scope| {
+                let worker =
+                    scope.spawn(|| server.client(listener.accept().unwrap().0, (ip, ip), false));
+                let mut client = BufReader::new(TcpStream::connect(address).unwrap());
+                client
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = |method: &str, cseq: u8, headers: &str, body: &str| {
+                    write!(client.get_mut(), "{method} rtsp://localhost/1 RTSP/1.0\r\nCSeq: {cseq}\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).unwrap();
+                    let mut reply = String::new();
+                    loop {
+                        let mut line = String::new();
+                        assert_ne!(client.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        reply.push_str(&line);
+                    }
+                    assert!(reply.starts_with("RTSP/1.0 200 OK\r\n"), "{reply}");
+                    assert!(reply.contains(&format!("CSeq: {cseq}\r\n")));
+                    reply
+                };
+                request(
+                    "ANNOUNCE",
+                    1,
+                    "Content-Type: application/sdp\r\n",
+                    "a=rtpmap:96 mpeg4-generic/44100/2\r\na=fmtp:96 mode=AAC-eld; constantDuration=480\r\n",
+                );
+                let reply = request(
+                    "SETUP",
+                    2,
+                    "Transport: RTP/AVP/UDP;unicast;mode=screen\r\n",
+                    "",
+                );
+                let port: u16 = reply
+                    .split_once(";server_port=")
+                    .unwrap()
+                    .1
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    UdpSocket::bind((ip, port)).unwrap_err().kind(),
+                    io::ErrorKind::AddrInUse
+                );
+                request("RECORD", 3, "Session: 1\r\n", "");
+                assert!(!server.state.active.load(Relaxed));
+                assert!(!server.media.lock().unwrap().audio[&(ip, ip)].video_ready());
+                if teardown {
+                    request("TEARDOWN", 4, "Session: 1\r\n", "");
+                } else {
+                    client.get_ref().shutdown(Shutdown::Write).unwrap();
+                }
+                worker.join().unwrap().unwrap();
+                assert!(server.media.lock().unwrap().audio.is_empty());
+                UdpSocket::bind((ip, port)).unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn dropping_a_replaced_audio_lease_preserves_the_current_lease() {
+        let server = Server::new(
+            "test".into(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(LogBus::new(10, None)),
+        );
+        let peer = (Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST);
+        let old = AudioLease::new(&server, peer, true).unwrap();
+        let new = AudioLease::new(&server, peer, true).unwrap();
+        assert_ne!(old.session.port, new.session.port);
+        drop(old);
+        assert!(Arc::ptr_eq(
+            &server.media.lock().unwrap().audio[&peer],
+            &new.session.gate
+        ));
+        drop(new);
+        assert!(server.media.lock().unwrap().audio.is_empty());
+    }
+
+    #[test]
+    fn ending_video_stops_only_that_peers_audio() {
+        let server = Server::new(
+            "test".into(),
+            Arc::default(),
+            Arc::default(),
+            Arc::new(LogBus::new(10, None)),
+        );
+        let ip = Ipv4Addr::LOCALHOST;
+        let peer = (ip, ip);
+        let other = (ip, Ipv4Addr::new(127, 0, 0, 2));
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        server.media.lock().unwrap().video = Some(VideoStream {
+            peer,
+            socket: listener.accept().unwrap().0,
+            decoded: true,
+        });
+        server.state.active.store(true, Relaxed);
+        let video = StreamLease(&server);
+        let current = AudioLease::new(&server, peer, false).unwrap();
+        let pending = AudioLease::new(&server, other, false).unwrap();
+        assert!(current.session.gate.video_ready());
+        assert!(!pending.session.gate.video_ready());
+        drop(video);
+        assert!(!current.session.gate.video_ready());
+        assert!(!server.state.active.load(Relaxed));
+        let media = server.media.lock().unwrap();
+        assert!(!media.audio.contains_key(&peer));
+        assert!(media.audio.contains_key(&other));
     }
 
     #[test]
