@@ -168,13 +168,13 @@ CAST_NAME="客厅电视" LAN_CIDR="192.168.31.0/24" bash install.sh
 
 ### 方式二：deb 包
 
-在 Ubuntu 26.04 LTS（amd64）上，从 [GitHub 发布页](https://github.com/Huabin1010/cast/releases)下载 `cast_2026.12.6_amd64.deb`，然后在下载目录运行：
+在 Ubuntu 26.04 LTS（amd64）上，从 [GitHub 发布页](https://github.com/Huabin1010/cast/releases)下载 `cast_2026.12.7_amd64.deb`，然后在下载目录运行：
 
 ```bash
-sudo apt install ./cast_2026.12.6_amd64.deb
+sudo apt install ./cast_2026.12.7_amd64.deb
 ```
 
-如需自行打包，运行 `VERSION=2026.12.6 bash packaging/build-deb.sh`，再安装 `dist/` 下生成的 `.deb`。本机已安装 `/usr/local/bin/uxplay` 和 `gmediarender` 两个补丁版接收端时，构建脚本默认将它们一并打包；设 `BUNDLE_RECEIVERS=0` 可改为依赖软件源里的版本。
+如需自行打包，运行 `bash packaging/build-deb.sh`，再安装 `dist/` 下生成的 `.deb` 与 `.deb.sha256`。版本号默认取 `Cargo.toml` 里的 workspace 版本，也可以用 `VERSION=2026.12.7` 覆盖。本机已安装 `/usr/local/bin/uxplay` 和 `gmediarender` 两个补丁版接收端时，构建脚本默认将它们一并打包；设 `BUNDLE_RECEIVERS=0` 可改为依赖软件源里的版本。
 
 安装后：
 
@@ -214,7 +214,19 @@ cast-gui
 - 设置：修改设备名、DLNA 端口，开启/关闭投屏画面上的分辨率与帧率显示（默认开启）；
 - 启动：设置登录后是否自动启动投屏中心，以及启动时是否静默最小化到系统托盘；
 - 日志：实时查看 `cast-hub` 最近日志；
-- 服务：服务未运行时可直接从面板启动，或打开配置目录。
+- 服务：服务未运行时可直接从面板启动，或打开配置目录；
+- 关于：打开 GitHub 仓库，检查更新并直接升级到 GitHub Releases 上的新版本。
+
+### 软件更新
+
+投屏中心启动约 3 秒后会自动向 GitHub 查询一次最新 Release，发现新版本时弹出提示；也可以随时在「**设置 → 关于 → 软件更新**」手动检查。更新流程：
+
+1. 从当前 Release 下载与架构匹配的 `.deb`（同时下载 `.sha256` 校验文件）；
+2. 校验文件大小和 SHA-256，不匹配会删除下载并报错；
+3. 用户目录安装（`~/.local/bin`）直接解包替换二进制，系统安装则用 `pkexec` 调起 `apt-get`，需要输入管理员密码；
+4. 安装完成后重启 `cast-hub` 用户服务，点「立即重启」重启投屏中心即可生效。
+
+自动检查可以用环境变量 `CAST_DISABLE_UPDATE_CHECK=1` 关闭。
 
 配置文件：`~/.config/cast/config.json`（权限 `0600`）。也可以用命令行修改：
 

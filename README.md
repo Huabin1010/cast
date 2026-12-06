@@ -170,13 +170,13 @@ CAST_NAME="Living Room TV" LAN_CIDR="192.168.31.0/24" bash install.sh
 
 ### Option 2: deb package
 
-On Ubuntu 26.04 LTS (amd64), download `cast_2026.12.6_amd64.deb` from [GitHub Releases](https://github.com/Huabin1010/cast/releases). In the download directory, run:
+On Ubuntu 26.04 LTS (amd64), download `cast_2026.12.7_amd64.deb` from [GitHub Releases](https://github.com/Huabin1010/cast/releases). In the download directory, run:
 
 ```bash
-sudo apt install ./cast_2026.12.6_amd64.deb
+sudo apt install ./cast_2026.12.7_amd64.deb
 ```
 
-To build the package yourself, run `VERSION=2026.12.6 bash packaging/build-deb.sh` and install the resulting `.deb` from `dist/`. The packaging script bundles the locally built (patched) `/usr/local/bin/uxplay` and `gmediarender` by default when both are available; set `BUNDLE_RECEIVERS=0` to depend on the distribution packages instead.
+To build the package yourself, run `bash packaging/build-deb.sh` and install the resulting `.deb` (plus its `.deb.sha256` checksum) from `dist/`. The version defaults to the workspace version in `Cargo.toml` and can be overridden with `VERSION=2026.12.7`. The packaging script bundles the locally built (patched) `/usr/local/bin/uxplay` and `gmediarender` by default when both are available; set `BUNDLE_RECEIVERS=0` to depend on the distribution packages instead.
 
 After installing:
 
@@ -216,7 +216,19 @@ Features:
 - settings: device name, DLNA port, and the resolution / frame-rate overlay on cast windows (enabled by default);
 - startup: whether to launch Cast Center after login, and whether to start silently minimised to the system tray;
 - logs: live view of recent `cast-hub` logs;
-- service: start the service from the panel when it is not running, or open the configuration directory.
+- service: start the service from the panel when it is not running, or open the configuration directory;
+- about: open the GitHub repository, check for updates, and upgrade straight from GitHub Releases.
+
+### Software updates
+
+About 3 seconds after launch, Cast Center queries GitHub for the latest release and shows a toast when a newer version exists. You can also check manually at **Settings → About → Software update**. The update flow:
+
+1. download the `.deb` matching the current architecture from that release, together with its `.sha256` checksum;
+2. verify the file size and SHA-256; on mismatch the download is deleted and an error is shown;
+3. user-directory installs (`~/.local/bin`) are replaced in place, while system installs go through `pkexec` and `apt-get` and ask for administrator approval;
+4. restart the `cast-hub` user service after installing, then press "Restart now" to apply the new version.
+
+Set `CAST_DISABLE_UPDATE_CHECK=1` to turn the automatic check off.
 
 Configuration file: `~/.config/cast/config.json` (mode `0600`). It can also be edited from the command line:
 

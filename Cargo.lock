@@ -908,7 +908,7 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cast-core"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "libc",
  "serde",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "cast-gui"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "cast-core",
  "futures",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "cast-hub"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "anyhow",
  "cast-core",
@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "cast-netmode"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "cast-core",
  "serde_json",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "cast-p2pd"
-version = "2026.12.6"
+version = "2026.12.7"
 dependencies = [
  "anyhow",
  "cast-core",

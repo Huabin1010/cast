@@ -31,6 +31,7 @@ mod single_instance;
 mod theme_colors;
 mod tray;
 mod tray_icon;
+mod update;
 
 use locale::Language;
 use single_instance::Launch;
@@ -299,6 +300,22 @@ enum Page {
     Logs,
 }
 
+/// 软件更新流程的状态，驱动设置页的按钮和说明文字。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    /// 已发现新版本，等待用户确认安装。
+    Available(String),
+    Downloading(String),
+    Installing(String),
+    /// 安装完成，需要重启应用加载新版本。
+    RestartNeeded(String),
+    UpToDate,
+    Failed(String),
+}
+
 impl Page {
     const ALL: [Page; 5] = [
         Page::Home,
@@ -380,6 +397,9 @@ pub struct CastApp {
     sidebar_collapsed: bool,
     prefs: UiPrefs,
     persist_prefs: bool,
+    /// 软件更新状态与待安装的 Release。
+    update_state: UpdateState,
+    pending_release: Option<update::ReleaseInfo>,
     /// 跟随系统外观时，系统主题变化需要重新应用。
     _appearance_subscription: Option<Subscription>,
 }
@@ -499,6 +519,8 @@ impl CastApp {
             sidebar_collapsed: false,
             prefs,
             persist_prefs: start_tasks,
+            update_state: UpdateState::Idle,
+            pending_release: None,
             _appearance_subscription: None,
         };
         if start_tasks {
@@ -510,10 +532,23 @@ impl CastApp {
                         cx.notify();
                     }
                 }));
+            // Close requests (title bar or window manager) only hide the window while
+            // the tray is available; quitting stays in the tray menu.
+            let weak = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let has_tray = weak
+                    .read_with(cx, |this, _| this.tray.is_some())
+                    .unwrap_or(false);
+                if has_tray {
+                    window.defer(cx, |window, _| window.minimize_window());
+                }
+                !has_tray
+            });
             app.sync_tray();
             app.start_polling(window, cx);
             app.start_tray_actions(window, cx);
             app.auto_start_service(window, cx);
+            app.schedule_update_check(window, cx);
             if cfg.silent_start {
                 cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -1313,12 +1348,226 @@ impl CastApp {
         cx.notify();
     }
 
-    fn title_bar(&self, c: &Palette) -> AnyElement {
+    /// 启动后延迟检查一次更新，避免和首次状态刷新抢网络。
+    fn schedule_update_check(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if std::env::var_os("CAST_DISABLE_UPDATE_CHECK").is_some() {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(3))
+                .await;
+            this.update_in(cx, |this, window, cx| this.check_updates(window, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn check_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing(_)
+        ) {
+            return;
+        }
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { update::latest_release() })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let lang = this.prefs.language;
+                match result {
+                    Ok(release) if update::is_newer(&release.version, update::CURRENT_VERSION) => {
+                        let version = release.version.clone();
+                        this.pending_release = Some(release);
+                        this.update_state = UpdateState::Available(version.clone());
+                        this.toast_info(
+                            lang.pick(
+                                format!("发现新版本 v{version}，可在「设置」中更新"),
+                                format!("Update v{version} is available in Settings"),
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        this.pending_release = None;
+                        this.update_state = UpdateState::UpToDate;
+                        this.toast_success(
+                            lang.pick(
+                                "当前已是最新版本",
+                                "You are already on the latest version",
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.pending_release = None;
+                        this.update_state = UpdateState::Failed(err.clone());
+                        this.toast_error(
+                            lang.pick(
+                                format!("检查更新失败：{err}"),
+                                format!("Update check failed: {err}"),
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(release) = self.pending_release.clone() else {
+            self.check_updates(window, cx);
+            return;
+        };
+        let version = release.version.clone();
+        self.update_state = UpdateState::Downloading(version.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let downloaded = cx
+                .background_spawn(async move { update::download(&release) })
+                .await;
+            let deb = match downloaded {
+                Ok(deb) => deb,
+                Err(err) => {
+                    this.update_in(cx, |this, window, cx| {
+                        this.update_state = UpdateState::Failed(err.clone());
+                        let lang = this.prefs.language;
+                        this.toast_error(
+                            lang.pick(
+                                format!("更新失败：{err}"),
+                                format!("Update failed: {err}"),
+                            ),
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update_in(cx, |this, _, cx| {
+                this.update_state = UpdateState::Installing(version.clone());
+                cx.notify();
+            })
+            .ok();
+            let installed = cx
+                .background_spawn(async move {
+                    let report = update::install(&deb)?;
+                    update::restart_hub();
+                    Ok::<_, String>(report)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                let lang = this.prefs.language;
+                match installed {
+                    Ok(report) => {
+                        this.update_state = UpdateState::RestartNeeded(version.clone());
+                        this.toast_success(
+                            lang.pick(
+                                format!(
+                                    "v{version} 已安装（{}），重启应用后生效",
+                                    report.location
+                                ),
+                                format!(
+                                    "Installed v{version} ({}). Restart to apply.",
+                                    report.location
+                                ),
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.update_state = UpdateState::Failed(err.clone());
+                        this.toast_error(
+                            lang.pick(
+                                format!("更新失败：{err}"),
+                                format!("Update failed: {err}"),
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn restart_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.prefs.language;
+        let Ok(exe) = std::env::current_exe() else {
+            self.toast_error(
+                lang.pick("无法定位当前程序，请手动重新打开", "Cannot locate the app; reopen it manually"),
+                window,
+                cx,
+            );
+            return;
+        };
+        // 等当前进程退出、释放单实例套接字后再启动新版本。
+        let command = format!("sleep 1; exec {}", update::shell_quote(&exe.display().to_string()));
+        match Command::new("setsid")
+            .arg("sh")
+            .arg("-c")
+            .arg(command)
+            .spawn()
+        {
+            Ok(_) => cx.quit(),
+            Err(err) => self.toast_error(
+                lang.pick(
+                    format!("无法重启应用：{err}，请手动重新打开"),
+                    format!("Cannot restart the app: {err}; reopen it manually"),
+                ),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    fn open_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.prefs.language;
+        if let Err(err) = Command::new("xdg-open").arg(update::REPO_URL).spawn() {
+            self.toast_error(
+                lang.pick(
+                    format!("无法打开浏览器：{err}"),
+                    format!("Cannot open the browser: {err}"),
+                ),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Minimise to the tray instead of quitting. Without a tray there is no way
+    /// back, so fall back to quitting as before.
+    fn minimize_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tray.is_none() {
+            cx.quit();
+            return;
+        }
+        window.minimize_window();
+    }
+
+    fn title_bar(&self, c: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.prefs.language;
         TitleBar::new()
             .bg(c.card)
             .border_color(c.border)
-            .on_close_window(|_, _, cx| cx.quit())
+            .on_close_window(cx.listener(|this, _, window, cx| this.minimize_to_tray(window, cx)))
             .child(
                 div()
                     .flex()
@@ -2526,6 +2775,96 @@ impl CastApp {
             }
         });
 
+        let update_detail: SharedString = {
+            let current = update::CURRENT_VERSION;
+            match &self.update_state {
+                UpdateState::Idle => lang
+                    .pick(
+                        format!("当前版本 v{current} · 通过 GitHub Releases 检查更新"),
+                        format!("Version v{current} · updates come from GitHub Releases"),
+                    )
+                    .into(),
+                UpdateState::Checking => lang
+                    .pick(
+                        "正在向 GitHub 查询最新版本…",
+                        "Checking GitHub for the latest release…",
+                    )
+                    .into(),
+                UpdateState::Available(version) => lang
+                    .pick(
+                        format!("发现新版本 v{version}（当前 v{current}）"),
+                        format!("Version v{version} is available (current v{current})"),
+                    )
+                    .into(),
+                UpdateState::Downloading(version) => lang
+                    .pick(
+                        format!("正在下载 v{version} 安装包…"),
+                        format!("Downloading the v{version} package…"),
+                    )
+                    .into(),
+                UpdateState::Installing(version) => lang
+                    .pick(
+                        format!("正在安装 v{version}，系统安装时可能需要管理员授权…"),
+                        format!("Installing v{version}; system installs may ask for administrator approval…"),
+                    )
+                    .into(),
+                UpdateState::RestartNeeded(version) => lang
+                    .pick(
+                        format!("v{version} 已安装，重启应用后生效"),
+                        format!("v{version} is installed; restart the app to apply it"),
+                    )
+                    .into(),
+                UpdateState::UpToDate => lang
+                    .pick(
+                        format!("当前已是最新版本 v{current}"),
+                        format!("You are on the latest version v{current}"),
+                    )
+                    .into(),
+                UpdateState::Failed(err) => lang
+                    .pick(
+                        format!("更新失败：{err}"),
+                        format!("Update failed: {err}"),
+                    )
+                    .into(),
+            }
+        };
+
+        let update_control: AnyElement = match &self.update_state {
+            UpdateState::Checking => Button::new("update-check")
+                .secondary()
+                .disabled(true)
+                .label(lang.pick("检查中…", "Checking…"))
+                .into_any_element(),
+            UpdateState::Downloading(_) => Button::new("update-progress")
+                .secondary()
+                .disabled(true)
+                .label(lang.pick("下载中…", "Downloading…"))
+                .into_any_element(),
+            UpdateState::Installing(_) => Button::new("update-progress")
+                .secondary()
+                .disabled(true)
+                .label(lang.pick("安装中…", "Installing…"))
+                .into_any_element(),
+            UpdateState::Available(version) => Button::new("update-install")
+                .primary()
+                .label(lang.pick(
+                    format!("更新到 v{version}"),
+                    format!("Update to v{version}"),
+                ))
+                .on_click(cx.listener(|this, _, window, cx| this.install_update(window, cx)))
+                .into_any_element(),
+            UpdateState::RestartNeeded(_) => Button::new("update-restart")
+                .primary()
+                .label(lang.pick("立即重启", "Restart now"))
+                .on_click(cx.listener(|this, _, window, cx| this.restart_app(window, cx)))
+                .into_any_element(),
+            _ => Button::new("update-check")
+                .secondary()
+                .label(lang.pick("检查更新", "Check for updates"))
+                .on_click(cx.listener(|this, _, window, cx| this.check_updates(window, cx)))
+                .into_any_element(),
+        };
+
         div()
             .flex()
             .flex_col()
@@ -2718,6 +3057,31 @@ impl CastApp {
                                 })),
                         )
                         .into_any_element(),
+                ],
+            ))
+            .child(settings_section(
+                lang.pick("关于", "About"),
+                &c,
+                vec![
+                    settings_control_row(
+                        lang.pick("GitHub 仓库", "GitHub repository"),
+                        lang.pick(
+                            "查看源码、提交问题反馈和浏览所有发布版本",
+                            "Source code, issue tracker, and every release",
+                        ),
+                        &c,
+                        Button::new("open-github")
+                            .secondary()
+                            .label(lang.pick("打开 GitHub", "Open GitHub"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_github(window, cx)))
+                            .into_any_element(),
+                    ),
+                    settings_control_row(
+                        lang.pick("软件更新", "Software update"),
+                        update_detail,
+                        &c,
+                        update_control,
+                    ),
                 ],
             ))
             .into_any_element()
@@ -3188,11 +3552,13 @@ fn settings_section(title: &'static str, c: &Palette, rows: Vec<AnyElement>) -> 
 }
 
 fn settings_control_row(
-    title: &'static str,
-    detail: &'static str,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
     c: &Palette,
     control: AnyElement,
 ) -> AnyElement {
+    let title: SharedString = title.into();
+    let detail: SharedString = detail.into();
     div()
         .flex()
         .items_center()
@@ -3211,7 +3577,12 @@ fn settings_control_row(
                         .text_color(c.text)
                         .child(title),
                 )
-                .child(div().text_size(px(12.)).text_color(c.muted).child(detail)),
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c.muted)
+                        .child(detail),
+                ),
         )
         .child(control)
         .into_any_element()
@@ -3228,7 +3599,7 @@ impl Render for CastApp {
             .flex_col()
             .bg(c.bg)
             .text_color(c.text)
-            .child(self.title_bar(&c))
+            .child(self.title_bar(&c, cx))
             .child(
                 div()
                     .flex_1()

@@ -10,7 +10,7 @@
 # 没有这两个文件时,deb 会改为依赖软件源里的 uxplay / gmediarender。
 #
 # 可用环境变量:
-#   VERSION=1.0.0        指定版本(默认日期)
+#   VERSION=1.0.0        指定版本（默认取 Cargo.toml 的 workspace 版本）
 #   BUNDLE_RECEIVERS=0   不打包本机的 UxPlay / gmediarender,改为写进依赖
 #   UXPLAY_BIN=...       指定 UxPlay 路径
 #   GMRENDER_BIN=...     指定 gmediarender 路径
@@ -19,8 +19,21 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$HERE"
 
-VERSION="${VERSION:-$(date +%Y.%m.%d)}"
+WORKSPACE_VERSION="$(awk '
+  /^\[workspace\.package\]/ { in_section = 1; next }
+  /^\[/ { in_section = 0 }
+  in_section && $1 == "version" {
+    gsub(/"/, "", $3)
+    print $3
+    exit
+  }
+' Cargo.toml)"
+VERSION="${VERSION:-$WORKSPACE_VERSION}"
 VERSION="${VERSION#v}"
+if [ -z "$VERSION" ]; then
+  echo "错误: 无法从 Cargo.toml 读取版本号，请用 VERSION=... 指定" >&2
+  exit 1
+fi
 ARCH="$(dpkg --print-architecture)"
 PKG="cast"
 NAME="${PKG}_${VERSION}_${ARCH}"
@@ -125,7 +138,7 @@ if [ -z "$SHLIBS" ]; then
 fi
 rm -rf "$DIST/.shlibdeps"
 
-EXTRA="gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-x, avahi-daemon, wmctrl, libnotify-bin, dnsmasq-base, dhcpcd-base, wpasupplicant, iw"
+EXTRA="curl, ca-certificates, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, gstreamer1.0-x, avahi-daemon, wmctrl, libnotify-bin, dnsmasq-base, dhcpcd-base, wpasupplicant, iw"
 if [ "$BUNDLE_RECEIVERS" = "0" ]; then
   EXTRA="$EXTRA, uxplay, gmediarender"
 fi
@@ -161,6 +174,16 @@ if [ ! -e /etc/default/cast ]; then
     printf 'CAST_USER=%s\n' "$U" > /etc/default/cast
     chmod 644 /etc/default/cast
   fi
+fi
+# 旧版 install.sh 把程序放在 /usr/local；存在时用新包覆盖，避免图形界面
+# 或自启动项仍然启动旧二进制。
+for bin in cast-gui cast-hub cast-netmode; do
+  if [ -e "/usr/local/bin/$bin" ]; then
+    cp -f "/usr/bin/$bin" "/usr/local/bin/$bin" || true
+  fi
+done
+if [ -e /usr/local/sbin/cast-p2pd ]; then
+  cp -f /usr/sbin/cast-p2pd /usr/local/sbin/cast-p2pd || true
 fi
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
@@ -203,6 +226,9 @@ find "$ROOT" -type d -exec chmod 755 {} +
 
 echo "==> 打包"
 fakeroot dpkg-deb --build --root-owner-group "$ROOT" "$DIST/$NAME.deb" >/dev/null
+SHA="$(sha256sum "$DIST/$NAME.deb" | cut -d' ' -f1)"
+printf '%s  %s\n' "$SHA" "$NAME.deb" > "$DIST/$NAME.deb.sha256"
 echo
 echo "完成: $DIST/$NAME.deb"
+echo "校验: $DIST/$NAME.deb.sha256"
 dpkg-deb -I "$DIST/$NAME.deb" | sed -n '1,20p'
