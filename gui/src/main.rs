@@ -244,7 +244,7 @@ struct ReceiverCard {
     accent: u32,
 }
 
-const RECEIVERS: [ReceiverCard; 3] = [
+const RECEIVERS: [ReceiverCard; 4] = [
     ReceiverCard {
         id: "receiver-airplay",
         tag: config::AIRPLAY,
@@ -265,6 +265,13 @@ const RECEIVERS: [ReceiverCard; 3] = [
         title: "Miracast",
         hint: "Wi-Fi 直连投屏，需要 cast-p2pd",
         accent: 0xa266d8,
+    },
+    ReceiverCard {
+        id: "receiver-lelink",
+        tag: config::LELINK,
+        title: "模拟电视",
+        hint: "小米系统投屏 · 同一局域网，无需 Wi-Fi 直连",
+        accent: 0xc47331,
     },
 ];
 
@@ -807,12 +814,7 @@ impl CastApp {
             return;
         }
         let verb = if enabled { "enable" } else { "disable" };
-        let label = match tag {
-            "airplay" => "AirPlay",
-            "dlna" => "DLNA",
-            "miracast" => "Miracast",
-            _ => tag,
-        };
+        let label = config::tag_title(tag);
         let action = if enabled { "已启用" } else { "已关闭" };
         self.set_receiver_pending(tag, Some(enabled));
         cx.notify();
@@ -1139,7 +1141,7 @@ impl CastApp {
                         div()
                             .text_size(px(11.))
                             .text_color(c.muted)
-                            .child("AirPlay · DLNA · Miracast"),
+                            .child("AirPlay · DLNA · Miracast · 模拟电视"),
                     ),
             )
             .into_any_element()
@@ -2118,7 +2120,7 @@ impl CastApp {
                     .line_height(px(16.))
                     .text_color(c.muted)
                     .child(
-                        "修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 于下一次投屏生效",
+                        "修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 和模拟电视于下一次投屏生效",
                     ),
             )
             .into_any_element()
@@ -2624,12 +2626,7 @@ impl CastApp {
 }
 
 fn owner_label(owner: &str) -> &str {
-    match owner {
-        config::AIRPLAY => "AirPlay",
-        config::DLNA => "DLNA",
-        config::MIRACAST => "Miracast",
-        other => other,
-    }
+    config::tag_title(owner)
 }
 
 fn network_title(status: Option<&netmode::Status>) -> &'static str {
@@ -3042,7 +3039,7 @@ mod tests {
             receivers.insert(
                 tag.to_string(),
                 ReceiverStatus {
-                    enabled: true,
+                    enabled: tag != config::LELINK,
                     state: "idle".into(),
                     owner: false,
                 },
@@ -3131,6 +3128,7 @@ mod tests {
                 "receiver-airplay",
                 "receiver-dlna",
                 "receiver-miracast",
+                "receiver-lelink",
                 "netmode-wifi",
                 "netmode-miracast",
                 "start-service",
@@ -3159,6 +3157,7 @@ mod tests {
             assert_eq!(window.find("receiver-airplay").checked(), Some(true));
             assert_eq!(window.find("receiver-dlna").checked(), Some(true));
             assert_eq!(window.find("receiver-miracast").checked(), Some(true));
+            assert_eq!(window.find("receiver-lelink").checked(), Some(false));
             assert_eq!(
                 window.find("start-service").disabled(),
                 Some(true),
@@ -3408,6 +3407,7 @@ mod tests {
                 None,
                 "没有无线网卡不应影响 AirPlay"
             );
+            assert_eq!(window.find("receiver-lelink").disabled(), None);
             assert_eq!(
                 window.find("netmode-miracast").disabled(),
                 Some(true),

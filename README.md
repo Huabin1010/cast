@@ -2,11 +2,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Turn an Ubuntu desktop into a receiver that "anything can cast to". A single background service provides AirPlay, DLNA and Miracast reception at the same time, and guarantees that **only one cast runs at a time**: whoever starts casting takes ownership, the other receivers are actually stopped and removed from phone discovery lists, and everything is restored as soon as that cast ends.
+Turn an Ubuntu desktop into an AirPlay, DLNA, Miracast, or LeLink receiver. A single background service ensures that **only one cast runs at a time**: the other receivers are paused and then restored when the cast ends.
 
 - iPhone: Control Center → Screen Mirroring, or in-app AirPlay
 - Apps such as Tencent Video: the TV button on the player page (DLNA)
 - Xiaomi / Android: the built-in "Cast" entry (Miracast / Wi-Fi Display over Wi-Fi Direct)
+- Xiaomi on the local network: enable the experimental TV receiver (模拟电视) and select the computer in the phone's built-in Cast settings.
 - Desktop control panel: `cast-gui` ("Cast Center" in the application menu)
 
 A player window pops up and goes fullscreen automatically when a cast starts. `Esc` leaves fullscreen, `F11` returns to it (Miracast windows also accept `Alt+F`).
@@ -19,13 +20,13 @@ A player window pops up and goes fullscreen automatically when a cast starts. `E
 
 ## Why exclusivity
 
-Each of the three protocols normally listens all the time, but one screen and one pair of speakers can only play one stream. With all three receivers running at once:
+Enabled receivers can listen concurrently, but one screen and one pair of speakers can only play one stream:
 
 - phones see several devices in the cast list and the user does not know which one to pick;
 - two simultaneous casts fight over the window and the audio device;
 - Miracast's idle advertisement makes phones believe the machine is "available" even though another protocol already owns it.
 
-So whenever any protocol starts casting, `cast-hub` **really stops / withdraws** the other two (it does not merely ignore them) and brings them back when the cast ends. From the phone's point of view, the other protocols simply do not exist while a cast is in progress.
+Whenever a cast starts, `cast-hub` pauses the other receivers and brings them back when the cast ends.
 
 ---
 
@@ -63,6 +64,14 @@ So whenever any protocol starts casting, `cast-hub` **really stops / withdraws**
 ---
 
 ## How each receiver works
+
+### Experimental TV receiver (LeLink LAN mirroring)
+
+Enable 模拟电视 in Cast Center or run `cast-hub enable lelink`. With the phone and desktop on the same IPv4 subnet, use Xiaomi's built-in Cast settings to select the desktop name. The desktop may use Ethernet; no Wi-Fi Direct, phone app, ADB, or root is needed.
+
+Use only on a trusted LAN: the legacy protocol has no pairing verification. It is off by default and uses Avahi mDNS discovery and TCP ports `52266` and `7100`. Only legacy LeLink H.264 video is supported; audio is not implemented.
+
+AirPlay now uses TCP `7002` instead of `7100` for mirroring to avoid a port conflict. Its other ports are unchanged. Check `7002` if your firewall allows AirPlay by individual port.
 
 ### AirPlay (UxPlay)
 
@@ -193,7 +202,7 @@ cast-gui
 Features:
 
 - status bar at the top: whether a cast is active and which protocol owns it;
-- three protocol cards: enable / pause AirPlay, DLNA and Miracast individually (applied immediately and persisted);
+- enable or pause AirPlay, DLNA, Miracast, and LeLink independently (the switches are persisted);
 - wireless card: shows whether Wi-Fi internet or Miracast exclusivity is active, with one-click switching (asks for administrator authorisation);
 - settings: device name, DLNA port, and the resolution / frame-rate overlay on cast windows (enabled by default);
 - startup: whether to launch Cast Center after login, and whether to start silently minimised to the system tray;
@@ -254,7 +263,7 @@ journalctl --user -u cast-hub -f        # orchestrator logs
 - `Esc`: leave fullscreen (become a window)
 - `F11`: toggle fullscreen / window
 
-All three player windows support these keys; on some desktops (e.g. the GStreamer window used for Miracast) `Alt+F` also toggles fullscreen.
+Player windows support these keys; on some desktops `Alt+F` also toggles fullscreen.
 
 ---
 

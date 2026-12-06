@@ -1,4 +1,5 @@
 mod hub;
+mod lelink;
 mod miracast;
 mod player;
 mod process;
@@ -13,7 +14,7 @@ use cast_core::logbus::LogBus;
 
 fn usage() -> ! {
     eprintln!(
-        "用法:\n  cast-hub [run]\n  cast-hub status [json]\n  cast-hub logs [行数]\n  cast-hub set name <设备名>\n  cast-hub set dlna-port <端口>\n  cast-hub set window-default fullscreen|window\n  cast-hub set window airplay|dlna|miracast follow|fullscreen|window\n  cast-hub set overlay on|off\n  cast-hub set autostart on|off\n  cast-hub set silent-start on|off\n  cast-hub enable|disable airplay|dlna|miracast\n  cast-hub test-peer IP PORT\n  cast-hub wfd-play PORT [fullscreen|window] [overlay|no-overlay]\n  cast-hub version"
+        "用法:\n  cast-hub [run]\n  cast-hub status [json]\n  cast-hub logs [行数]\n  cast-hub set name <设备名>\n  cast-hub set dlna-port <端口>\n  cast-hub set window-default fullscreen|window\n  cast-hub set window airplay|dlna|miracast|lelink follow|fullscreen|window\n  cast-hub set overlay on|off\n  cast-hub set autostart on|off\n  cast-hub set silent-start on|off\n  cast-hub enable|disable airplay|dlna|miracast|lelink\n  cast-hub test-peer IP PORT\n  cast-hub wfd-play PORT [fullscreen|window] [overlay|no-overlay]\n  cast-hub version"
     );
     std::process::exit(2);
 }

@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use gstreamer_app::AppSrc;
 use gstreamer_video as gst_video;
 use gstreamer_video::VideoFrameExt;
 use x11::xlib;
@@ -278,7 +279,14 @@ pub fn run(port: u16, fullscreen: bool, debug_overlay: bool) -> i32 {
             if guard.0 {
                 return;
             }
-            if add_video_branch(&pipeline_for_pad, pad, &window_for_pad, debug_overlay, fullscreen) {
+            if add_video_branch(
+                &pipeline_for_pad,
+                pad,
+                &window_for_pad,
+                debug_overlay,
+                fullscreen,
+                CropMode::SideBars,
+            ) {
                 guard.0 = true;
                 println!("stream video: {name}");
             }
@@ -323,6 +331,97 @@ pub fn run(port: u16, fullscreen: bool, debug_overlay: bool) -> i32 {
     rc
 }
 
+pub(crate) struct MirrorPlayer {
+    pipeline: gst::Pipeline,
+    input: AppSrc,
+    bus: gst::Bus,
+    window: WindowState,
+    decoded: Arc<AtomicBool>,
+}
+
+impl MirrorPlayer {
+    pub(crate) fn new(fullscreen: bool, overlay: bool) -> anyhow::Result<Self> {
+        gst::init()?;
+        let pipeline = gst::Pipeline::new();
+        let input = AppSrc::builder()
+            .caps(
+                &gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .build(),
+            )
+            .format(gst::Format::Time)
+            .is_live(true)
+            .do_timestamp(true)
+            .build();
+        pipeline.add(&input)?;
+        let window = WindowState::new(fullscreen);
+        let src = input.static_pad("src").expect("appsrc has a source pad");
+        anyhow::ensure!(
+            add_video_branch(
+                &pipeline,
+                &src,
+                &window,
+                overlay,
+                false,
+                CropMode::PortraitOnly
+            ),
+            "创建镜像视频分支失败"
+        );
+        let decoded = Arc::new(AtomicBool::new(false));
+        let flag = decoded.clone();
+        let pad = pipeline
+            .by_name("video_convert")
+            .and_then(|element| element.static_pad("src"))
+            .ok_or_else(|| anyhow::anyhow!("找不到镜像视频输出"))?;
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            flag.store(true, Ordering::Relaxed);
+            gst::PadProbeReturn::Remove
+        });
+        let bus = pipeline.bus().expect("pipeline has a bus");
+        let player = Self {
+            pipeline,
+            input,
+            bus,
+            window,
+            decoded,
+        };
+        player.pipeline.set_state(gst::State::Playing)?;
+        Ok(player)
+    }
+
+    pub(crate) fn push(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+        self.poll()?;
+        anyhow::ensure!(
+            self.input.current_level_bytes() < 8 * 1024 * 1024,
+            "镜像解码队列已满"
+        );
+        self.input.push_buffer(gst::Buffer::from_mut_slice(bytes))?;
+        Ok(())
+    }
+
+    pub(crate) fn decoded(&self) -> bool {
+        self.decoded.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn poll(&self) -> anyhow::Result<()> {
+        while let Some(msg) = self.bus.pop() {
+            match msg.view() {
+                gst::MessageView::Error(err) => anyhow::bail!("镜像播放失败: {}", err.error()),
+                gst::MessageView::Eos(..) => anyhow::bail!("镜像播放已结束"),
+                gst::MessageView::Element(_) => self.window.handle_element(&msg),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MirrorPlayer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
 fn pad_video_size(pad: &gst::Pad) -> Option<VideoSize> {
     let caps = pad.current_caps()?;
     let structure = caps.structure(0)?;
@@ -351,165 +450,261 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
     a.max(1)
 }
 
-const BAR_CHECK_EVERY: u64 = 15;
-/// 锁定前需要连续采样的次数(15 帧一次,4 次约 1 秒)。
-const BAR_SAMPLES: usize = 4;
-/// 采样之间允许的波动;超过说明画面还在变,重新采样。
+const BAR_ROWS: usize = 24;
 const BAR_SPREAD: i32 = 8;
-/// 已锁定后,偏离超过该像素且连续出现,才认为需要重新测量。
-const BAR_UNLOCK_DELTA: i32 = 128;
-const BAR_UNLOCK_SAMPLES: u32 = 24;
+const BAR_WIDEN_DELTA: i32 = 16;
 const BAR_LUMA_THRESHOLD: u8 = 24;
-const BAR_MIN_WIDTH: usize = 16;
+const BAR_MIN_WIDTH: i32 = 16;
+const BAR_WIDEN_FRAMES: u8 = 2;
+const BAR_NARROW_FRAMES: u8 = 4;
 
-/// 在亮度平面上找左右对称的黑边宽度(像素,偶数);整帧全黑返回 None。
-fn detect_side_bars(luma: &[u8], stride: usize, width: usize, height: usize) -> Option<i32> {
-    let mut first = width;
-    let mut last = 0usize;
-    let mut found = false;
-    for y in (0..height).step_by(4) {
-        let Some(row) = luma.get(y * stride..y * stride + width) else {
-            break;
-        };
-        if let Some(x) = row[..first].iter().position(|v| *v > BAR_LUMA_THRESHOLD) {
-            first = x;
-            found = true;
-        }
-        if let Some(x) = row[last..].iter().rposition(|v| *v > BAR_LUMA_THRESHOLD) {
-            last += x;
-            found = true;
+#[derive(Clone, Copy)]
+enum CropMode {
+    SideBars,
+    PortraitOnly,
+}
+
+impl CropMode {
+    fn minimum_crop(self, info: &gst_video::VideoInfo) -> i32 {
+        match self {
+            Self::SideBars => BAR_MIN_WIDTH,
+            // LeLink embeds a portrait viewport in a landscape canvas. Dark edges
+            // of a landscape scene must not resize the window within that orientation.
+            Self::PortraitOnly => {
+                let par = info.par();
+                let portrait_max_width = (i64::from(info.height()) * i64::from(par.denom().max(1))
+                    - 1)
+                    / i64::from(par.numer().max(1));
+                let crop = (i64::from(info.width()) - portrait_max_width + 1) / 2;
+                crop.max(i64::from(BAR_MIN_WIDTH)) as i32
+            }
         }
     }
-    if !found {
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarObservation {
+    limit: i32,
+    confirmed_edges: bool,
+}
+
+fn detect_side_bars(
+    luma: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+) -> Option<BarObservation> {
+    let rows = height.min(BAR_ROWS);
+    if width <= 2 * BAR_MIN_WIDTH as usize || stride < width || rows < 3 {
         return None;
     }
-    let left = first;
-    let right = width - 1 - last;
-    let bar = left.min(right) & !1;
-    Some(if bar >= BAR_MIN_WIDTH { bar as i32 } else { 0 })
+    let mut left = [width; 2];
+    let mut right = [width; 2];
+    let mut edges = [(width, width); BAR_ROWS];
+    let mut active = 0;
+    for (i, edges) in edges[..rows].iter_mut().enumerate() {
+        let y = (2 * i + 1) * height / (2 * rows);
+        let start = y.checked_mul(stride)?;
+        let row = luma.get(start..start.checked_add(width)?)?;
+        let lit = |v: &u8| *v > BAR_LUMA_THRESHOLD;
+        let cluster = |pixels: &[u8]| pixels.iter().filter(|p| lit(p)).count() >= 3;
+        let Some((block, pixels)) = row.chunks(8).enumerate().find(|(_, p)| cluster(p)) else {
+            continue;
+        };
+        let mut l = block * 8 + pixels.iter().position(lit)?;
+        // A real edge can start with one or two lit pixels in the previous block.
+        for _ in 0..2 {
+            if l > 0 && lit(&row[l - 1]) {
+                l -= 1;
+            }
+        }
+        let Some((block, pixels)) = row.rchunks(8).enumerate().find(|(_, p)| cluster(p)) else {
+            continue;
+        };
+        let mut r = block * 8 + pixels.iter().rev().position(lit)?;
+        for _ in 0..2 {
+            if r + 1 < width && lit(&row[width - 2 - r]) {
+                r += 1;
+            }
+        }
+        track_edge(&mut left, l);
+        track_edge(&mut right, r);
+        *edges = (l, r);
+        active += 1;
+    }
+    if active < 3 {
+        return None;
+    }
+    // The second-outermost row rejects one noisy scanline. A new crop also
+    // needs recurring boundaries, not merely a symmetric bright object.
+    let bar = left[1].min(right[1]) & !1;
+    let tolerance = (width / 128).max(8);
+    let support = |edge: fn(&(usize, usize)) -> usize, target| {
+        edges[..rows]
+            .chunks(rows.div_ceil(3))
+            .filter(|band| {
+                band.iter()
+                    .any(|pair| edge(pair).abs_diff(target) <= tolerance)
+            })
+            .count()
+            >= 2
+            && edges[..rows]
+                .iter()
+                .filter(|pair| edge(pair).abs_diff(target) <= tolerance)
+                .count()
+                >= (rows / 4).max(2)
+    };
+    let solid_edges = left[1].abs_diff(right[1]) <= 2 * tolerance
+        && support(|pair| pair.0, left[1])
+        && support(|pair| pair.1, right[1]);
+    Some(BarObservation {
+        limit: if bar >= BAR_MIN_WIDTH as usize {
+            bar as i32
+        } else {
+            0
+        },
+        confirmed_edges: solid_edges && width - 2 * bar >= width.min(height) / 4,
+    })
+}
+
+fn track_edge(edges: &mut [usize; 2], value: usize) {
+    if value <= edges[0] {
+        *edges = [value, edges[0]];
+    } else if value < edges[1] {
+        edges[1] = value;
+    }
+}
+
+struct PendingCrop {
+    min: i32,
+    max: i32,
+    frames: u8,
 }
 
 #[derive(Default)]
-struct BarDetector {
-    frames: u64,
-    size: Option<(u32, u32)>,
-    samples: Vec<i32>,
-    locked: Option<i32>,
+struct CropPolicy {
     applied: i32,
-    off_streak: u32,
+    widen: u8,
+    narrow: Option<PendingCrop>,
 }
 
-impl BarDetector {
-    fn update(&mut self, pad: &gst::Pad, buffer: &gst::BufferRef) -> Option<i32> {
-        let n = self.frames;
-        self.frames += 1;
-        if !n.is_multiple_of(BAR_CHECK_EVERY) {
-            return None;
-        }
-        let debug = std::env::var_os("CAST_BAR_DEBUG").is_some();
-        let Some(caps) = pad.current_caps() else {
-            if debug {
-                eprintln!("bar debug: 没有 caps");
-            }
+impl CropPolicy {
+    fn update(&mut self, observation: Option<BarObservation>, minimum_crop: i32) -> Option<i32> {
+        let Some(BarObservation {
+            limit,
+            confirmed_edges,
+        }) = observation
+        else {
+            self.widen = 0;
+            self.narrow = None;
             return None;
         };
-        let Ok(info) = gst_video::VideoInfo::from_caps(&caps) else {
-            if debug {
-                eprintln!("bar debug: VideoInfo 解析失败");
-            }
-            return None;
-        };
-        let size = (info.width(), info.height());
-        if self.size != Some(size) {
-            self.size = Some(size);
-            self.samples.clear();
-            self.locked = None;
-            self.off_streak = 0;
-            if self.applied != 0 {
+        // Losing part of the image is worse than showing padding during a rotation.
+        if limit < self.applied && (limit == 0 || self.applied - limit > BAR_WIDEN_DELTA) {
+            self.narrow = None;
+            self.widen += 1;
+            if (limit == 0 && confirmed_edges) || self.widen >= BAR_WIDEN_FRAMES {
+                self.widen = 0;
                 self.applied = 0;
                 return Some(0);
             }
             return None;
         }
-        if !matches!(
-            info.format(),
-            gst_video::VideoFormat::I420 | gst_video::VideoFormat::Yv12 | gst_video::VideoFormat::Nv12
-        ) {
-            if debug {
-                eprintln!("bar debug: 不支持格式 {:?}", info.format());
-            }
+        self.widen = 0;
+        // Once cropped, dark content inside the viewport is not evidence that it shrank.
+        if self.applied != 0 || !confirmed_edges || limit < minimum_crop {
+            self.narrow = None;
             return None;
         }
-        let Ok(frame) = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info) else {
-            if debug {
-                eprintln!("bar debug: 无法读取帧");
+        let next = match self.narrow.take() {
+            Some(pending) if pending.max.max(limit) - pending.min.min(limit) <= BAR_SPREAD => {
+                PendingCrop {
+                    min: pending.min.min(limit),
+                    max: pending.max.max(limit),
+                    frames: pending.frames + 1,
+                }
             }
-            return None;
+            _ => PendingCrop {
+                min: limit,
+                max: limit,
+                frames: 1,
+            },
         };
-        let Ok(luma) = frame.plane_data(0) else {
-            if debug {
-                eprintln!("bar debug: 没有亮度平面");
-            }
-            return None;
-        };
-        let Some(first_stride) = frame.plane_stride().first() else {
-            if debug {
-                eprintln!("bar debug: 没有 stride");
-            }
-            return None;
-        };
-        let stride = *first_stride as usize;
-        let Some(bar) = detect_side_bars(luma, stride, info.width() as usize, info.height() as usize)
-        else {
-            if debug {
-                eprintln!("bar debug: 整帧全黑 {}x{}", info.width(), info.height());
-            }
-            return None;
-        };
-        if debug {
-            eprintln!("bar debug: 检出 {bar}px, 采样 {} 个", self.samples.len());
+        if next.frames >= BAR_NARROW_FRAMES {
+            self.applied = next.min;
+            Some(next.min)
+        } else {
+            self.narrow = Some(next);
+            None
         }
-        self.decide(bar)
     }
+}
 
-    /// 连续采样稳定后取中位数一次定位并锁定;锁定后不再跟随小幅变化。
-    fn decide(&mut self, bar: i32) -> Option<i32> {
-        let Some(locked) = self.locked else {
-            self.samples.push(bar);
-            if self.samples.len() < BAR_SAMPLES {
-                return None;
-            }
-            let (low, high) = self
-                .samples
-                .iter()
-                .fold((i32::MAX, i32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-            if high - low > BAR_SPREAD {
-                self.samples.remove(0);
-                return None;
-            }
-            let mut sorted = self.samples.clone();
-            sorted.sort_unstable();
-            let median = sorted[sorted.len() / 2] & !1;
-            self.samples.clear();
-            self.locked = Some(median);
-            if median == self.applied {
-                return None;
-            }
-            self.applied = median;
-            return Some(median);
-        };
-        if (bar - locked).abs() <= BAR_UNLOCK_DELTA {
-            self.off_streak = 0;
-            return None;
-        }
-        self.off_streak += 1;
-        if self.off_streak >= BAR_UNLOCK_SAMPLES {
-            self.locked = None;
-            self.samples.clear();
-            self.off_streak = 0;
-        }
-        None
+fn measure_bars(info: &gst_video::VideoInfo, buffer: &gst::BufferRef) -> Option<BarObservation> {
+    if info.width() <= info.height()
+        || !matches!(
+            info.format(),
+            gst_video::VideoFormat::I420
+                | gst_video::VideoFormat::Yv12
+                | gst_video::VideoFormat::Nv12
+        )
+    {
+        return None;
     }
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, info).ok()?;
+    detect_side_bars(
+        frame.plane_data(0).ok()?,
+        usize::try_from(frame.plane_stride()[0]).ok()?,
+        info.width() as usize,
+        info.height() as usize,
+    )
+}
+
+fn install_auto_crop(crop: &gst::Element, mode: CropMode) {
+    let Some(pad) = crop.static_pad("sink") else {
+        return;
+    };
+    let state = Mutex::new((None, CropPolicy::default()));
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
+        move |pad, probe| {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let (info, policy) = &mut *state;
+            let change = if let Some(buffer) = probe.buffer() {
+                info.as_ref().and_then(|info| {
+                    policy.update(measure_bars(info, buffer), mode.minimum_crop(info))
+                })
+            } else if let Some(gst::EventView::Caps(event)) = probe.event().map(|e| e.view()) {
+                let new_info = gst_video::VideoInfo::from_caps(event.caps()).ok();
+                let layout = |info: &gst_video::VideoInfo| {
+                    (
+                        info.width(),
+                        info.height(),
+                        info.format(),
+                        mode.minimum_crop(info),
+                    )
+                };
+                let changed = info.as_ref().map(layout) != new_info.as_ref().map(layout);
+                *info = new_info;
+                if !changed {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let was_cropped = policy.applied != 0;
+                *policy = CropPolicy::default();
+                was_cropped.then_some(0)
+            } else {
+                return gst::PadProbeReturn::Ok;
+            };
+            drop(state);
+            if let Some(bar) = change
+                && let Some(crop) = pad.parent_element()
+            {
+                crop.set_properties(&[("left", &bar), ("right", &bar)]);
+                println!("crop side bars {bar}px");
+            }
+            gst::PadProbeReturn::Ok
+        },
+    );
 }
 
 fn display_aspect(video: VideoSize) -> (u64, u64) {
@@ -581,6 +776,7 @@ fn add_video_branch(
     window: &WindowState,
     debug_overlay: bool,
     fullscreen: bool,
+    crop_mode: CropMode,
 ) -> bool {
     let osd = if debug_overlay {
         osd_launch_fragment()
@@ -648,24 +844,8 @@ fn add_video_branch(
         }
         gst::PadProbeReturn::Ok
     });
-    if let Some(crop) = bin.by_name("video_crop")
-        && let Some(pad) = crop.static_pad("sink")
-    {
-        let detector = Mutex::new(BarDetector::default());
-        pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-            if let Some(buffer) = info.buffer() {
-                let bar = detector
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .update(pad, buffer);
-                if let Some(bar) = bar {
-                    crop.set_property("left", bar);
-                    crop.set_property("right", bar);
-                    println!("crop side bars {bar}px");
-                }
-            }
-            gst::PadProbeReturn::Ok
-        });
+    if let Some(crop) = bin.by_name("video_crop") {
+        install_auto_crop(&crop, crop_mode);
     }
     if let Some(convert) = bin.by_name("video_convert")
         && let Some(pad) = convert.static_pad("sink")
@@ -782,56 +962,182 @@ mod tests {
     }
 
     #[test]
-    fn detects_symmetric_side_bars() {
-        let (w, h) = (192usize, 108usize);
-        let mut luma = vec![0u8; w * h];
-        for y in 0..h {
-            for x in 72..120 {
-                luma[y * w + x] = 200;
+    fn detects_side_bars_without_counting_stride_padding_or_noise() {
+        let (w, h, stride) = (191, 108, 200);
+        let mut luma = vec![255; stride * h];
+        for row in luma.chunks_exact_mut(stride) {
+            row[..w].fill(16);
+            row[73..w - 73].fill(120);
+            row[0] = 255;
+        }
+        luma[2 * stride..2 * stride + 8].fill(255);
+        assert_eq!(detect_side_bars(&luma, stride, w, h), bars(72));
+        assert_eq!(detect_side_bars(&vec![16; stride * h], stride, w, h), None);
+        assert_eq!(detect_side_bars(&luma[..stride], stride, w, h), None);
+    }
+
+    fn bars(limit: i32) -> Option<BarObservation> {
+        Some(BarObservation {
+            limit,
+            confirmed_edges: true,
+        })
+    }
+
+    #[test]
+    fn does_not_crop_around_subtitles_or_one_sided_content() {
+        let (w, h) = (192, 108);
+        let mut luma = vec![16; w * h];
+        for row in luma.chunks_exact_mut(w).skip(84).take(18) {
+            row[48..144].fill(180);
+        }
+        let subtitle = detect_side_bars(&luma, w, w, h).unwrap();
+        assert!(!subtitle.confirmed_edges);
+        for row in luma.chunks_exact_mut(w) {
+            row[0..24].fill(180);
+        }
+        let asymmetric = detect_side_bars(&luma, w, w, h).unwrap();
+        assert_eq!(asymmetric.limit, 0);
+        assert!(!asymmetric.confirmed_edges);
+        let mut policy = CropPolicy::default();
+        for _ in 0..10 {
+            assert_eq!(policy.update(Some(subtitle), BAR_MIN_WIDTH), None);
+        }
+        for _ in 0..BAR_NARROW_FRAMES {
+            policy.update(bars(72), BAR_MIN_WIDTH);
+        }
+        assert_eq!(policy.update(Some(asymmetric), BAR_MIN_WIDTH), None);
+        assert_eq!(policy.update(Some(asymmetric), BAR_MIN_WIDTH), Some(0));
+    }
+
+    #[test]
+    fn waits_for_stable_crop_and_holds_it_during_dark_frames_and_jitter() {
+        let mut policy = CropPolicy::default();
+        for limit in [710, 712, 680, 710, 714, 708] {
+            assert_eq!(policy.update(bars(limit), BAR_MIN_WIDTH), None);
+        }
+        assert_eq!(policy.update(None, BAR_MIN_WIDTH), None);
+        for limit in [710, 714, 708] {
+            assert_eq!(policy.update(bars(limit), BAR_MIN_WIDTH), None);
+        }
+        assert_eq!(policy.update(bars(712), BAR_MIN_WIDTH), Some(708));
+        for _ in 0..5 {
+            assert_eq!(policy.update(None, BAR_MIN_WIDTH), None);
+            assert_eq!(policy.update(bars(704), BAR_MIN_WIDTH), None);
+            assert_eq!(policy.update(bars(714), BAR_MIN_WIDTH), None);
+        }
+        for _ in 0..6 {
+            assert_eq!(policy.update(bars(780), BAR_MIN_WIDTH), None);
+        }
+        assert_eq!(policy.applied, 708);
+        assert_eq!(policy.update(bars(0), BAR_MIN_WIDTH), Some(0));
+    }
+
+    #[test]
+    fn lelink_crop_requires_a_portrait_display_aspect() {
+        gst::init().unwrap();
+        let info = |par| {
+            gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, 1920, 1080)
+                .par(par)
+                .build()
+                .unwrap()
+        };
+        assert_eq!(
+            CropMode::SideBars.minimum_crop(&info(gst::Fraction::new(1, 1))),
+            16
+        );
+        assert_eq!(
+            CropMode::PortraitOnly.minimum_crop(&info(gst::Fraction::new(1, 1))),
+            421
+        );
+        assert_eq!(
+            CropMode::PortraitOnly.minimum_crop(&info(gst::Fraction::new(4, 3))),
+            556
+        );
+    }
+
+    #[test]
+    fn lelink_crop_pipeline_switches_orientation_without_landscape_jitter() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(
+            "appsrc name=src format=time ! videocrop name=crop ! appsink name=sink sync=false",
+        )
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        install_auto_crop(&pipeline.by_name("crop").unwrap(), CropMode::PortraitOnly);
+        let info = |w, h| {
+            gst_video::VideoInfo::builder(gst_video::VideoFormat::I420, w, h)
+                .build()
+                .unwrap()
+        };
+        let landscape = info(1920, 1080);
+        src.set_caps(Some(&landscape.to_caps().unwrap()));
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let mut frame = 0;
+        let mut send = |info: &gst_video::VideoInfo, bar: usize, luma: u8| {
+            let mut bytes = vec![128; info.size()];
+            let stride = info.stride()[0] as usize;
+            let width = info.width() as usize;
+            for row in bytes[..stride * info.height() as usize].chunks_exact_mut(stride) {
+                row[..width].fill(16);
+                row[bar..width - bar].fill(luma);
+            }
+            let mut buffer = gst::Buffer::from_mut_slice(bytes);
+            buffer
+                .get_mut()
+                .unwrap()
+                .set_pts(gst::ClockTime::from_mseconds(frame * 16));
+            frame += 1;
+            src.push_buffer(buffer).unwrap();
+            sink.try_pull_sample(gst::ClockTime::from_seconds(2))
+                .map(|sample| {
+                    let output = gst_video::VideoInfo::from_caps(sample.caps().unwrap()).unwrap();
+                    (output.width(), output.height())
+                })
+        };
+        let full = Some((1920, 1080));
+        let cropped = Some((500, 1080));
+        let mut output = Vec::new();
+        let mut expected = Vec::new();
+        for landscape_bar in [0, 170] {
+            for _ in 0..4 {
+                output.push(send(&landscape, 710, 120));
+            }
+            output.push(send(&landscape, 0, 16));
+            expected.extend([full, full, full, cropped, cropped]);
+            if landscape_bar > 0 {
+                output.push(send(&landscape, landscape_bar, 120));
+                expected.push(cropped);
+            }
+            output.push(send(&landscape, landscape_bar, 120));
+            expected.push(full);
+            for bar in [166, 0, 170, 0, 162, 420, 0] {
+                for _ in 0..8 {
+                    output.push(send(&landscape, bar, 120));
+                    expected.push(full);
+                }
             }
         }
-        assert_eq!(detect_side_bars(&luma, w, w, h), Some(72));
-        assert_eq!(detect_side_bars(&vec![0u8; w * h], w, w, h), None);
-    }
-
-    #[test]
-    fn locks_once_after_stable_samples() {
-        let mut d = BarDetector::default();
-        for _ in 0..BAR_SAMPLES - 1 {
-            assert_eq!(d.decide(720), None);
+        for _ in 0..4 {
+            output.push(send(&landscape, 710, 120));
         }
-        assert_eq!(d.decide(720), Some(720));
-        for _ in 0..500 {
-            assert_eq!(d.decide(716), None);
-        }
-    }
-
-    #[test]
-    fn waits_for_next_stable_window_when_samples_disagree() {
-        let mut d = BarDetector::default();
-        assert_eq!(d.decide(720), None);
-        assert_eq!(d.decide(700), None);
-        assert_eq!(d.decide(720), None);
-        assert_eq!(d.decide(700), None);
-        assert_eq!(d.decide(720), None);
-        assert_eq!(d.decide(720), None);
-        assert_eq!(d.decide(720), None);
-        assert_eq!(d.decide(720), Some(720));
-    }
-
-    #[test]
-    fn re_measures_only_after_sustained_large_change() {
-        let mut d = BarDetector::default();
-        for _ in 0..BAR_SAMPLES {
-            d.decide(720);
-        }
-        for _ in 0..BAR_UNLOCK_SAMPLES {
-            assert_eq!(d.decide(0), None);
-        }
-        for _ in 0..BAR_SAMPLES - 1 {
-            assert_eq!(d.decide(0), None);
-        }
-        assert_eq!(d.decide(0), Some(0));
+        let portrait = info(500, 1080);
+        src.set_caps(Some(&portrait.to_caps().unwrap()));
+        output.push(send(&portrait, 0, 120));
+        pipeline.set_state(gst::State::Null).unwrap();
+        expected.extend([full, full, full, cropped, cropped]);
+        assert_eq!(output, expected);
     }
 
     #[test]

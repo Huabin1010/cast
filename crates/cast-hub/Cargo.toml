@@ -11,11 +11,16 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 cast-core = { path = "../cast-core" }
+gio = "0.22"
 gstreamer = "0.25.4"
+gstreamer-app = "0.25"
 gstreamer-video = "0.25"
+if-addrs = "0.15.0"
 libc.workspace = true
+openssl = "0.10.82"
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6.5"
 thiserror.workspace = true
 x11 = { version = "2.21", features = ["xlib"] }
