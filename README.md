@@ -170,12 +170,15 @@ CAST_NAME="Living Room TV" LAN_CIDR="192.168.31.0/24" bash install.sh
 
 ### Option 2: deb package
 
+On Ubuntu 26.04 LTS (amd64), download `cast_2026.12.6_amd64.deb` from [GitHub Releases](https://github.com/Huabin1010/cast/releases). In the download directory, run:
+
 ```bash
-bash packaging/build-deb.sh
-sudo apt install ./dist/cast_*_amd64.deb
+sudo apt install ./cast_2026.12.6_amd64.deb
 ```
 
-The packaging script bundles the locally built (patched) `/usr/local/bin/uxplay` and `gmediarender` by default; set `BUNDLE_RECEIVERS=0` to depend on the distribution packages instead. After installing:
+To build the package yourself, run `VERSION=2026.12.6 bash packaging/build-deb.sh` and install the resulting `.deb` from `dist/`. The packaging script bundles the locally built (patched) `/usr/local/bin/uxplay` and `gmediarender` by default when both are available; set `BUNDLE_RECEIVERS=0` to depend on the distribution packages instead.
+
+After installing:
 
 ```bash
 systemctl --user enable --now cast-hub   # desktop orchestrator
@@ -202,6 +205,8 @@ Open "Cast Center" from the application menu, or run:
 ```bash
 cast-gui
 ```
+
+To change the interface language, open **Settings → Appearance** (**设置 → 外观** in Chinese) and choose **English** or **简体中文**. The change takes effect immediately, and Cast Center remembers your choice the next time it opens.
 
 Features:
 

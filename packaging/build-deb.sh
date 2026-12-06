@@ -84,7 +84,7 @@ EOF
 
 cat > "$ROOT/usr/lib/systemd/user/cast-hub.service" <<'EOF'
 [Unit]
-Description=Cast hub: AirPlay + DLNA + Miracast, one cast at a time
+Description=Cast hub: AirPlay, DLNA, Miracast and LeLink, one cast at a time
 After=graphical-session.target avahi-daemon.service
 PartOf=graphical-session.target
 
@@ -113,7 +113,7 @@ Standards-Version: 4.6.2
 Package: cast
 Architecture: any
 Depends: \${shlibs:Depends}, \${misc:Depends}
-Description: AirPlay/DLNA/Miracast receiver
+Description: AirPlay, DLNA, Miracast and LeLink casting receiver
 EOF
 BINS=("$ROOT/usr/bin/cast-hub" "$ROOT/usr/bin/cast-gui" "$ROOT/usr/bin/cast-netmode" "$ROOT/usr/sbin/cast-p2pd")
 if [ "$BUNDLE_RECEIVERS" = "1" ]; then
@@ -140,12 +140,13 @@ Maintainer: cast <cast@localhost>
 Installed-Size: $(du -sk "$ROOT" | cut -f1)
 Depends: $SHLIBS, $EXTRA
 Recommends: network-manager
-Description: AirPlay / DLNA / Miracast 投屏接收端与桌面控制面板
- 一个服务同时提供 AirPlay(UxPlay)、DLNA(gmediarender) 与
- Miracast(Wi-Fi 直连)接收能力，同一时间只允许一路投屏。
- 附带基于 Rust + GPUI 的桌面控制面板 cast-gui。
+Description: AirPlay, DLNA, Miracast and LeLink casting receiver
+ One background service accepts AirPlay (UxPlay), DLNA (gmediarender),
+ Miracast (Wi-Fi Direct) and experimental LeLink (LAN mirroring),
+ allowing only one cast at a time. The package includes the Cast Center
+ desktop control panel (cast-gui).
  .
- 不包含也不启用 ADB / scrcpy 投屏功能。
+ ADB and scrcpy casting are not included or enabled.
 EOF
 
 cat > "$ROOT/DEBIAN/postinst" <<'EOF'
@@ -173,14 +174,14 @@ elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
 fi
 cat <<'NOTE'
-cast 已安装。启用方式:
-  桌面控制面板:  应用菜单 -> 投屏中心(cast-gui)
-  用户级服务:    systemctl --user enable --now cast-hub
-  Miracast:      sudo systemctl enable --now cast-p2pd
-                 (还需按项目 README 把无线网卡从 NetworkManager 排除)
-  无线网卡切换:  cast-netmode status
-                 sudo cast-netmode wifi / sudo cast-netmode miracast
-本包不启用 ADB / scrcpy 投屏。
+Cast is installed. To get started:
+  Desktop controls:  Open Cast Center (cast-gui) from the applications menu.
+  User service:      systemctl --user enable --now cast-hub
+  Miracast:          sudo systemctl enable --now cast-p2pd
+                     Follow the README to exclude your Wi-Fi adapter from NetworkManager.
+  Wi-Fi mode:        cast-netmode status
+                     sudo cast-netmode wifi / sudo cast-netmode miracast
+This package does not enable ADB or scrcpy casting.
 NOTE
 exit 0
 EOF

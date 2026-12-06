@@ -168,13 +168,15 @@ CAST_NAME="客厅电视" LAN_CIDR="192.168.31.0/24" bash install.sh
 
 ### 方式二：deb 包
 
+在 Ubuntu 26.04 LTS（amd64）上，从 [GitHub 发布页](https://github.com/Huabin1010/cast/releases)下载 `cast_2026.12.6_amd64.deb`，然后在下载目录运行：
+
 ```bash
-bash packaging/build-deb.sh
-sudo apt install ./dist/cast_*_amd64.deb
+sudo apt install ./cast_2026.12.6_amd64.deb
 ```
 
-构建脚本默认把本机 `/usr/local/bin/uxplay`、`gmediarender`（补丁版）一起打包；也可以用
-`BUNDLE_RECEIVERS=0` 改成依赖软件源里的版本。安装后：
+如需自行打包，运行 `VERSION=2026.12.6 bash packaging/build-deb.sh`，再安装 `dist/` 下生成的 `.deb`。本机已安装 `/usr/local/bin/uxplay` 和 `gmediarender` 两个补丁版接收端时，构建脚本默认将它们一并打包；设 `BUNDLE_RECEIVERS=0` 可改为依赖软件源里的版本。
+
+安装后：
 
 ```bash
 systemctl --user enable --now cast-hub   # 桌面总控
@@ -201,6 +203,8 @@ sudo make install
 ```bash
 cast-gui
 ```
+
+要切换界面语言，打开「**设置 → 外观**」（英文界面中为 **Settings → Appearance**），选择「**简体中文**」或「**English**」。切换立即生效，下次打开投屏中心时仍会使用所选语言。
 
 功能：
 
