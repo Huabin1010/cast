@@ -924,6 +924,8 @@ dependencies = [
  "futures",
  "gpui-kit",
  "ksni",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

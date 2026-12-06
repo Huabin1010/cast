@@ -196,6 +196,7 @@ Features:
 - three protocol cards: enable / pause AirPlay, DLNA and Miracast individually (applied immediately and persisted);
 - wireless card: shows whether Wi-Fi internet or Miracast exclusivity is active, with one-click switching (asks for administrator authorisation);
 - settings: device name, DLNA port, and the resolution / frame-rate overlay on cast windows (enabled by default);
+- startup: whether to launch Cast Center after login, and whether to start silently minimised to the system tray;
 - logs: live view of recent `cast-hub` logs;
 - service: start the service from the panel when it is not running, or open the configuration directory.
 
@@ -205,9 +206,13 @@ Configuration file: `~/.config/cast/config.json` (mode `0600`). It can also be e
 cast-hub set name "Living Room TV"
 cast-hub set dlna-port 49494
 cast-hub set overlay off
+cast-hub set autostart on
+cast-hub set silent-start on
 cast-hub enable miracast
 cast-hub disable airplay
 ```
+
+Autostart is per user: enabling it writes `~/.config/autostart/cast-gui.desktop` and disabling it removes that file, so no sudo is required. With silent start enabled, `cast-gui` minimises itself to the system tray instead of showing its window; click the tray icon to bring it back. The player window still pops up automatically when a cast starts.
 
 ---
 

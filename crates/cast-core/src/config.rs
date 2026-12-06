@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,10 @@ pub struct Config {
     pub window_modes: BTreeMap<String, WindowMode>,
     #[serde(default = "default_debug_overlay")]
     pub debug_overlay: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub silent_start: bool,
 }
 
 fn default_debug_overlay() -> bool {
@@ -79,6 +84,10 @@ struct RawConfig {
     window_modes: BTreeMap<String, String>,
     #[serde(default = "default_debug_overlay")]
     debug_overlay: bool,
+    #[serde(default)]
+    autostart: bool,
+    #[serde(default)]
+    silent_start: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +129,8 @@ impl Default for Config {
             default_fullscreen: false,
             window_modes: BTreeMap::new(),
             debug_overlay: true,
+            autostart: false,
+            silent_start: false,
         }
     }
 }
@@ -173,6 +184,8 @@ impl Config {
         }
         cfg.default_fullscreen = raw.default_fullscreen;
         cfg.debug_overlay = raw.debug_overlay;
+        cfg.autostart = raw.autostart;
+        cfg.silent_start = raw.silent_start;
         for (tag, mode) in raw.window_modes {
             if let Some(mode) = WindowMode::parse(&mode)
                 && is_tag(&tag)
@@ -242,7 +255,12 @@ impl Config {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or_default();
-        let tmp = dir.join(format!(".config-{}-{stamp}.json", std::process::id()));
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            ".config-{}-{stamp}-{seq}.json",
+            std::process::id()
+        ));
         let result = (|| -> Result<(), ConfigError> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -328,6 +346,8 @@ mod tests {
         cfg.set_window_mode(AIRPLAY, WindowMode::Fullscreen);
         cfg.set_window_mode(DLNA, WindowMode::Window);
         cfg.debug_overlay = false;
+        cfg.autostart = true;
+        cfg.silent_start = true;
         cfg.save_to(&path).unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
