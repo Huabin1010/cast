@@ -279,6 +279,8 @@ const SIDEBAR_WIDTH: f32 = 224.;
 const SIDEBAR_COLLAPSED_WIDTH: f32 = 64.;
 const SIDEBAR_ANIMATION_MS: u64 = 220;
 const RECEIVER_LOADING_MS: u64 = 400;
+const RECEIVER_CARD_MIN_WIDTH: f32 = 200.;
+const RECEIVER_CARD_GAP: f32 = 12.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -1872,13 +1874,13 @@ impl CastApp {
     fn receiver_cards(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = Palette::get(cx);
         let connected = self.connected();
-        let mut cards = Vec::new();
-        for card in RECEIVERS {
-            let receiver = self.receiver(card.tag);
+        let mut render_card = |card: &ReceiverCard| {
+            let tag = card.tag;
+            let receiver = self.receiver(tag);
             let enabled = receiver.map(|r| r.enabled).unwrap_or(false);
             let is_owner = receiver.map(|r| r.owner).unwrap_or(false);
-            let pending = self.receiver_pending(card.tag);
-            let blocked = self.miracast_blocked(card.tag);
+            let pending = self.receiver_pending(tag);
+            let blocked = self.miracast_blocked(tag);
             let checked = pending.unwrap_or(if blocked { false } else { enabled });
             let tone = if blocked {
                 Tone::Warning
@@ -1895,84 +1897,105 @@ impl CastApp {
             } else {
                 card.hint
             };
-            cards.push(
+            div()
+                .id(SharedString::from(format!("receiver-card-{tag}")))
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .flex_1()
+                .min_w_0()
+                .p_4()
+                .bg(c.card)
+                .border_1()
+                .border_color(c.border)
+                .rounded(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(9.))
+                                        .h(px(9.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(card.accent)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text)
+                                        .child(card.title),
+                                ),
+                        )
+                        .child(receiver_toggle(
+                            card.id,
+                            checked,
+                            pending.is_some(),
+                            !connected || blocked,
+                            cx.listener(move |this, checked, window, cx| {
+                                this.set_receiver(tag, *checked, window, cx);
+                            }),
+                            &c,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_grow_1()
+                        .whitespace_normal()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(c.muted)
+                        .child(hint),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when_some(pending, |this, target| {
+                            this.child(receiver_busy_chip(tag, target, &c))
+                        })
+                        .when(pending.is_none(), |this| {
+                            this.child(status_chip(tone, state_label, &c))
+                        })
+                        .when(is_owner && pending.is_none(), |this| {
+                            this.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c.green)
+                                    .child("当前投屏"),
+                            )
+                        }),
+                )
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(RECEIVER_CARD_GAP))
+            .children(RECEIVERS.chunks(2).map(|pair| {
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_3()
                     .flex_1()
-                    .p_4()
-                    .bg(c.card)
-                    .border_1()
-                    .border_color(c.border)
-                    .rounded(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(9.))
-                                            .h(px(9.))
-                                            .rounded_full()
-                                            .bg(rgb(card.accent)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(16.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c.text)
-                                            .child(card.title),
-                                    ),
-                            )
-                            .child(receiver_toggle(
-                                card.id,
-                                checked,
-                                pending.is_some(),
-                                !connected || blocked,
-                                cx.listener(move |this, checked, window, cx| {
-                                    this.set_receiver(card.tag, *checked, window, cx);
-                                }),
-                                &c,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(18.))
-                            .text_color(c.muted)
-                            .child(hint),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when_some(pending, |this, target| {
-                                this.child(receiver_busy_chip(card.tag, target, &c))
-                            })
-                            .when(pending.is_none(), |this| {
-                                this.child(status_chip(tone, state_label, &c))
-                            })
-                            .when(is_owner && pending.is_none(), |this| {
-                                this.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(c.green)
-                                        .child("← 当前投屏"),
-                                )
-                            }),
-                    ),
-            );
-        }
-
-        div().flex().gap_3().children(cards).into_any_element()
+                    .flex_basis(px(RECEIVER_CARD_MIN_WIDTH * 2. + RECEIVER_CARD_GAP))
+                    .min_w_0()
+                    .gap(px(RECEIVER_CARD_GAP))
+                    .children(pair.iter().map(&mut render_card))
+            }))
+            .into_any_element()
     }
 
     fn window_card(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3472,6 +3495,83 @@ mod tests {
             app.read_with(cx, |app, _| (app.connected(), app.status_summary()));
         assert!(!connected, "服务不可达时不能被判定为在线");
         assert_eq!(summary, "未运行");
+    }
+
+    #[gpui_kit::test]
+    fn receiver_cards_reflow_without_clipping(cx: &mut TestAppContext) {
+        let mut status = sample_status();
+        status.owner = config::LELINK.into();
+        *status.receivers.get_mut(config::LELINK).unwrap() = ReceiverStatus {
+            enabled: true,
+            state: "casting".into(),
+            owner: true,
+        };
+        let hub = Arc::new(MockHub::new(status.clone()));
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub, net.clone());
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-receivers");
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_status(Ok(status), window, cx);
+                app.net_status = Some(net.current());
+                cx.notify();
+            });
+        })
+        .unwrap();
+
+        let assert_layout = |window: &Window, cols: usize| {
+            let left = window.find("sidebar").bounds().right();
+            let right = window.viewport_size().width;
+            let bounds = RECEIVERS.map(|receiver| {
+                let card = window
+                    .find(SharedString::from(format!(
+                        "receiver-card-{}",
+                        receiver.tag
+                    )))
+                    .bounds();
+                let toggle = window.find(receiver.id);
+                assert!(card.left() >= left && card.right() <= right, "{card:?}");
+                assert!(toggle.visible(), "{} 不可见", receiver.id);
+                let toggle = toggle.bounds();
+                assert!(toggle.right() <= card.right());
+                card
+            });
+            for row in bounds.chunks(cols) {
+                assert_eq!(row[0].left(), bounds[0].left());
+                for (i, card) in row.iter().enumerate() {
+                    assert_eq!(card.top(), row[0].top());
+                    assert_eq!(card.size, row[0].size);
+                    if i > 0 {
+                        assert!(row[i - 1].right() < card.left());
+                    }
+                }
+            }
+            if cols == 2 {
+                assert!(bounds[2].top() > bounds[0].bottom());
+            }
+        };
+
+        cx.simulate_window_resize(handle.into(), size(px(820.), px(560.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_layout(window, 2);
+        })
+        .unwrap();
+
+        cx.simulate_window_resize(handle.into(), size(px(980.), px(820.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_layout(window, 2);
+            window.click("sidebar-toggle", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_layout(window, 4);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
