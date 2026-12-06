@@ -12,6 +12,7 @@ use x11::xlib;
 const WINDOW_MARGIN: u32 = 100;
 const OSD_COLOR: u32 = 0xff00ff00;
 const OSD_UPDATE: Duration = Duration::from_millis(500);
+const LELINK_SCALE: &str = "videoscale add-borders=true";
 
 const OSD_RES_ELEMENT: &str = "cast_osd_res";
 const OSD_FPS_ELEMENT: &str = "cast_osd_fps";
@@ -783,17 +784,18 @@ fn add_video_branch(
     } else {
         String::new()
     };
-    // Xv 在 XWayland 下会把 textoverlay 的 OSD 吞掉;窗口模式用 ximagesink
-    // (窗口和视频同尺寸,1:1 显示),全屏则靠 xvimagesink 缩放画面。
-    let sink = if fullscreen {
-        "xvimagesink sync=false force-aspect-ratio=true"
-    } else {
-        "ximagesink sync=false force-aspect-ratio=true"
+    let (scale, sink) = match (crop_mode, fullscreen) {
+        // Keep ximagesink for LeLink's OSD. It requests new caps on resize but
+        // needs a scaler after crop and OSD to render at the requested size.
+        (CropMode::PortraitOnly, _) => (Some(LELINK_SCALE), "ximagesink"),
+        (_, true) => (None, "xvimagesink"),
+        (_, false) => (None, "ximagesink"),
     };
+    let scale = scale.map_or_else(String::new, |s| format!(" ! {s}"));
     let desc = format!(
         "queue name=video_queue max-size-buffers=0 max-size-bytes=0 max-size-time=500000000 \
-         ! h264parse ! avdec_h264 ! videocrop name=video_crop ! videoconvert name=video_convert{osd} \
-         ! {sink}"
+         ! h264parse ! avdec_h264 ! videocrop name=video_crop ! videoconvert name=video_convert{osd}{scale} \
+         ! {sink} sync=false force-aspect-ratio=true"
     );
     // 不自动 ghost 未连接的 pad:textoverlay 的 text_sink 会抢走名为 sink 的 ghost pad。
     let bin = match gst::parse::bin_from_description(&desc, false) {
@@ -1138,6 +1140,50 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         expected.extend([full, full, full, cropped, cropped]);
         assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn lelink_scaling_keeps_aspect_when_switching_orientation() {
+        gst::init().unwrap();
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=src format=time ! {LELINK_SCALE} ! \
+             video/x-raw,width=64,height=36,pixel-aspect-ratio=1/1 ! appsink name=sink sync=false"
+        ))
+        .unwrap()
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+        let src = pipeline
+            .by_name("src")
+            .unwrap()
+            .downcast::<AppSrc>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("sink")
+            .unwrap()
+            .downcast::<gstreamer_app::AppSink>()
+            .unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+
+        let mut observed = Vec::new();
+        for (width, height) in [(16, 9), (8, 16), (16, 9)] {
+            let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Rgbx, width, height)
+                .build()
+                .unwrap();
+            src.set_caps(Some(&info.to_caps().unwrap()));
+            src.push_buffer(gst::Buffer::from_mut_slice(vec![255; info.size()]))
+                .unwrap();
+            let sample = sink
+                .try_pull_sample(gst::ClockTime::from_seconds(2))
+                .unwrap();
+            let map = sample.buffer().unwrap().map_readable().unwrap();
+            let row = &map.as_slice()[18 * 64 * 4..19 * 64 * 4];
+            let bright = row.chunks_exact(4).map(|pixel| pixel[0] > 240);
+            observed.push(bright.collect::<Vec<_>>());
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        let landscape = vec![true; 64];
+        let portrait = (0..64).map(|x| (23..41).contains(&x)).collect();
+        assert_eq!(observed, [landscape.clone(), portrait, landscape]);
     }
 
     #[test]
