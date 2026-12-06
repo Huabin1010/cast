@@ -8,10 +8,11 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cast_core::autostart;
-use cast_core::config::{AIRPLAY, Config, DLNA, MIRACAST, TAGS, WindowMode, is_tag};
+use cast_core::config::{AIRPLAY, Config, DLNA, LELINK, MIRACAST, TAGS, WindowMode, is_tag};
 use cast_core::ipc::{ReceiverStatus, Status, hub_socket_path};
 use cast_core::logbus::LogBus;
 
+use crate::lelink::Lelink;
 use crate::miracast::Miracast;
 use crate::process::{Daemon, Event, EventKind};
 
@@ -33,6 +34,7 @@ pub struct Hub {
     airplay: Daemon,
     dlna: Daemon,
     miracast: Miracast,
+    lelink: Lelink,
     sock: PathBuf,
 }
 
@@ -68,6 +70,13 @@ impl Hub {
             cfg.debug_overlay,
             tx,
         );
+        let lelink = Lelink::new(
+            log.clone(),
+            &cfg.name,
+            cfg.enabled(LELINK),
+            cfg.fullscreen_for(LELINK),
+            cfg.debug_overlay,
+        );
         let mut hub = Self {
             log,
             cfg,
@@ -78,6 +87,7 @@ impl Hub {
             airplay,
             dlna,
             miracast,
+            lelink,
             sock: hub_socket_path(),
         };
         hub.airplay.enabled = hub.cfg.enabled(AIRPLAY);
@@ -130,9 +140,11 @@ impl Hub {
                 break;
             }
             let now = Instant::now();
+            self.sync_lelink_owner();
             if now >= next_tick {
                 self.airplay.supervise(now);
                 self.dlna.supervise(now);
+                self.lelink.supervise(now);
                 next_tick = now + Duration::from_secs(1);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -208,6 +220,21 @@ impl Hub {
         }
     }
 
+    fn sync_lelink_owner(&mut self) {
+        let active = self.lelink.active();
+        if active && self.owner.is_empty() || !active && self.owner == LELINK {
+            self.handle_event_locked(Event {
+                tag: LELINK.into(),
+                kind: if active {
+                    EventKind::Active
+                } else {
+                    EventKind::Idle
+                },
+                generation: 0,
+            });
+        }
+    }
+
     fn suspend_others(&mut self, tag: &str) {
         if tag != AIRPLAY {
             self.airplay.suspend();
@@ -217,6 +244,9 @@ impl Hub {
         }
         if tag != MIRACAST {
             self.miracast.suspend();
+        }
+        if tag != LELINK {
+            self.lelink.set_suspended(true);
         }
     }
 
@@ -229,6 +259,9 @@ impl Hub {
         }
         if tag != MIRACAST {
             self.miracast.suspend_resume();
+        }
+        if tag != LELINK {
+            self.lelink.set_suspended(false);
         }
     }
 
@@ -284,7 +317,7 @@ impl Hub {
             }
             "enable" | "disable" => {
                 if parts.len() != 2 || !is_tag(parts[1]) {
-                    return "ERR usage: enable|disable airplay|dlna|miracast".into();
+                    return "ERR usage: enable|disable airplay|dlna|miracast|lelink".into();
                 }
                 match self.set_enabled(parts[1], *first == "enable") {
                     Ok(()) => "OK".into(),
@@ -391,6 +424,7 @@ impl Hub {
                 AIRPLAY => (self.airplay.status(), self.airplay.enabled),
                 DLNA => (self.dlna.status(), self.dlna.enabled),
                 MIRACAST => self.miracast.status(),
+                LELINK => self.lelink.status(),
                 _ => unreachable!(),
             };
             receivers.insert(
@@ -417,10 +451,11 @@ impl Hub {
             &self.owner
         };
         format!(
-            "owner: {owner}\nairplay: {}\ndlna: {}\nmiracast: {}",
+            "owner: {owner}\nairplay: {}\ndlna: {}\nmiracast: {}\nlelink: {}",
             self.airplay.status(),
             self.dlna.status(),
-            self.miracast.status_with_transport()
+            self.miracast.status_with_transport(),
+            self.lelink.status().0,
         )
     }
 
@@ -436,6 +471,7 @@ impl Hub {
             AIRPLAY => self.airplay.set_enabled(on),
             DLNA => self.dlna.set_enabled(on),
             MIRACAST => self.miracast.set_enabled(on),
+            LELINK => self.lelink.set_enabled(on),
             _ => return Err(format!("未知接收端 {tag}")),
         }
         self.log.log(
@@ -467,6 +503,7 @@ impl Hub {
         self.airplay.set_command(uxplay_cmd(&self.cfg));
         self.dlna.set_command(gmrender_cmd(&self.cfg));
         self.miracast.set_name(name);
+        self.lelink.set_name(name);
         Ok(())
     }
 
@@ -547,6 +584,7 @@ impl Hub {
             .map_err(|err| err.to_string())?;
         self.sync_debug_env();
         self.miracast.set_debug_overlay(on);
+        self.lelink.set_debug_overlay(on);
         for tag in [AIRPLAY, DLNA] {
             if self.owner == tag {
                 self.mark_overlay_pending(tag);
@@ -641,6 +679,7 @@ impl Hub {
             MIRACAST => self
                 .miracast
                 .set_fullscreen(self.cfg.fullscreen_for(MIRACAST)),
+            LELINK => self.lelink.set_fullscreen(self.cfg.fullscreen_for(LELINK)),
             _ => {}
         }
     }
@@ -649,6 +688,7 @@ impl Hub {
         self.airplay.set_enabled(false);
         self.dlna.set_enabled(false);
         self.miracast.shutdown();
+        self.lelink.shutdown();
     }
 }
 
@@ -673,7 +713,13 @@ pub fn uxplay_cmd(cfg: &Config) -> Vec<String> {
             "-fps",
             "60",
             "-taper",
+            // UxPlay's legacy mirror port (7100) is used by LeLink.
             "-p",
+            "tcp",
+            "7002,7000,7001",
+            "-p",
+            "udp",
+            "7011,6001,6000",
         ]
         .iter()
         .map(|arg| (*arg).to_string()),
@@ -829,7 +875,8 @@ mod tests {
         let json = h.dispatch("status json");
         let st: Status = serde_json::from_str(&json).unwrap();
         assert_eq!(st.config.name, "测试设备");
-        assert_eq!(st.receivers.len(), 3);
+        assert_eq!(st.receivers.len(), TAGS.len());
+        assert!(!st.receivers[LELINK].enabled);
 
         assert!(h.dispatch("config").contains("测试设备"));
         assert_eq!(h.dispatch("logs 10"), "[hub] hello");
@@ -848,7 +895,7 @@ mod tests {
         assert_eq!(h.dispatch(""), "ERR unknown command");
         assert_eq!(
             h.dispatch("enable nope"),
-            "ERR usage: enable|disable airplay|dlna|miracast"
+            "ERR usage: enable|disable airplay|dlna|miracast|lelink"
         );
         let _ = std::fs::remove_file(&h.cfg_path);
     }
@@ -899,6 +946,8 @@ mod tests {
         assert!(ux.windows(2).any(|w| w == ["-n", "客厅"]));
         assert!(ux.iter().any(|arg| arg == "-avdec"));
         assert!(ux.windows(2).any(|w| w == ["-vs", "ximagesink"]));
+        assert!(ux.windows(3).any(|w| w == ["-p", "tcp", "7002,7000,7001"]));
+        assert!(ux.windows(3).any(|w| w == ["-p", "udp", "7011,6001,6000"]));
         assert!(!ux.iter().any(|arg| arg == "-fs"));
         let gm = gmrender_cmd(&cfg);
         assert_eq!(gm[0], "/usr/local/bin/gmediarender");

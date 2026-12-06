@@ -153,7 +153,10 @@ mod tests {
 
     #[test]
     fn quote_exec_handles_spaces() {
-        assert_eq!(quote_exec("/usr/local/bin/cast-gui"), "/usr/local/bin/cast-gui");
+        assert_eq!(
+            quote_exec("/usr/local/bin/cast-gui"),
+            "/usr/local/bin/cast-gui"
+        );
         assert_eq!(
             quote_exec("/opt/my apps/cast-gui"),
             "\"/opt/my apps/cast-gui\""

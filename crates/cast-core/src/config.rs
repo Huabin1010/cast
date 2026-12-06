@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const AIRPLAY: &str = "airplay";
 pub const DLNA: &str = "dlna";
 pub const MIRACAST: &str = "miracast";
-pub const TAGS: [&str; 3] = [AIRPLAY, DLNA, MIRACAST];
+pub const LELINK: &str = "lelink";
+pub const TAGS: [&str; 4] = [AIRPLAY, DLNA, MIRACAST, LELINK];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -125,7 +126,10 @@ impl Default for Config {
         Self {
             name,
             dlna_port: port,
-            receivers: TAGS.iter().map(|tag| ((*tag).to_string(), true)).collect(),
+            receivers: TAGS
+                .iter()
+                .map(|&tag| (tag.to_string(), tag != LELINK))
+                .collect(),
             default_fullscreen: false,
             window_modes: BTreeMap::new(),
             debug_overlay: true,
@@ -257,10 +261,7 @@ impl Config {
             .unwrap_or_default();
         static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = dir.join(format!(
-            ".config-{}-{stamp}-{seq}.json",
-            std::process::id()
-        ));
+        let tmp = dir.join(format!(".config-{}-{stamp}-{seq}.json", std::process::id()));
         let result = (|| -> Result<(), ConfigError> {
             let mut file = fs::OpenOptions::new()
                 .write(true)
@@ -289,6 +290,7 @@ pub fn tag_title(tag: &str) -> &str {
         AIRPLAY => "AirPlay",
         DLNA => "DLNA",
         MIRACAST => "Miracast",
+        LELINK => "模拟电视",
         other => other,
     }
 }
@@ -317,7 +319,7 @@ mod tests {
         assert!(!cfg.default_fullscreen);
         assert!(cfg.debug_overlay);
         for tag in TAGS {
-            assert!(cfg.enabled(tag));
+            assert_eq!(cfg.enabled(tag), tag != LELINK);
             assert!(is_tag(tag));
             assert_eq!(cfg.window_mode(tag), WindowMode::Follow);
             assert!(!cfg.fullscreen_for(tag));
@@ -343,6 +345,7 @@ mod tests {
             ..Default::default()
         };
         cfg.set_enabled(DLNA, false);
+        cfg.set_enabled(LELINK, true);
         cfg.set_window_mode(AIRPLAY, WindowMode::Fullscreen);
         cfg.set_window_mode(DLNA, WindowMode::Window);
         cfg.debug_overlay = false;
@@ -357,6 +360,7 @@ mod tests {
         assert_eq!(loaded, cfg);
         assert!(!loaded.enabled(DLNA));
         assert!(loaded.enabled(AIRPLAY));
+        assert!(loaded.enabled(LELINK));
         assert_eq!(loaded.window_mode(AIRPLAY), WindowMode::Fullscreen);
         assert_eq!(loaded.window_mode(DLNA), WindowMode::Window);
         assert!(loaded.fullscreen_for(AIRPLAY));
@@ -421,6 +425,7 @@ mod tests {
         assert!(!cfg.enabled(DLNA));
         assert!(cfg.enabled(AIRPLAY));
         assert!(cfg.enabled(MIRACAST));
+        assert!(!cfg.enabled(LELINK));
         assert!(!cfg.receivers.contains_key("bogus"));
         assert!(cfg.debug_overlay);
         let _ = fs::remove_file(path);
