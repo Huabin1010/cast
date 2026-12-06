@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, rgb};
-use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::locale::Language;
 
 fn color(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -115,11 +117,11 @@ pub enum ThemeChoice {
 impl ThemeChoice {
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, language: Language) -> &'static str {
         match self {
-            Self::System => "跟随系统",
-            Self::Light => "浅色",
-            Self::Dark => "深色",
+            Self::System => language.pick("跟随系统", "Follow system"),
+            Self::Light => language.pick("浅色", "Light"),
+            Self::Dark => language.pick("深色", "Dark"),
         }
     }
 
@@ -141,44 +143,58 @@ impl ThemeChoice {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct UiPrefs {
-    #[serde(default)]
-    theme: Option<String>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiPrefs {
+    pub theme: ThemeChoice,
+    pub language: Language,
+}
+
+impl UiPrefs {
+    pub fn load() -> Self {
+        match std::fs::read(prefs_path()) {
+            Ok(data) => Self::decode(&data),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(self) {
+        let Ok(data) = serde_json::to_vec_pretty(&self.encode()) else {
+            return;
+        };
+        let path = prefs_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, data);
+    }
+
+    fn decode(data: &[u8]) -> Self {
+        let Ok(prefs) = serde_json::from_slice::<Value>(data) else {
+            return Self::default();
+        };
+        Self {
+            theme: prefs["theme"]
+                .as_str()
+                .and_then(ThemeChoice::parse)
+                .unwrap_or_default(),
+            language: prefs["language"]
+                .as_str()
+                .and_then(|value| {
+                    Language::ALL
+                        .into_iter()
+                        .find(|lang| lang.as_str() == value)
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    fn encode(self) -> Value {
+        json!({ "theme": self.theme.as_str(), "language": self.language.as_str() })
+    }
 }
 
 fn prefs_path() -> PathBuf {
     cast_core::config::path().with_file_name("ui.json")
-}
-
-/// 读取上次选择的外观；没有记录或读取失败时跟随系统。
-pub fn load_theme_choice() -> ThemeChoice {
-    let Ok(data) = std::fs::read(prefs_path()) else {
-        return ThemeChoice::System;
-    };
-    let Ok(prefs) = serde_json::from_slice::<UiPrefs>(&data) else {
-        return ThemeChoice::System;
-    };
-    prefs
-        .theme
-        .as_deref()
-        .and_then(ThemeChoice::parse)
-        .unwrap_or_default()
-}
-
-/// 记住用户选择的外观，失败时忽略（只影响下次启动）。
-pub fn save_theme_choice(choice: ThemeChoice) {
-    let prefs = UiPrefs {
-        theme: Some(choice.as_str().to_string()),
-    };
-    let Ok(data) = serde_json::to_vec_pretty(&prefs) else {
-        return;
-    };
-    let path = prefs_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(path, data);
 }
 
 /// 把外观选择应用到 gpui-kit 主题。
@@ -187,5 +203,62 @@ pub fn apply_theme(choice: ThemeChoice, window: Option<&mut Window>, cx: &mut Ap
         ThemeChoice::System => Theme::sync_system_appearance(window, cx),
         ThemeChoice::Light => Theme::change(ThemeMode::Light, window, cx),
         ThemeChoice::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_all_theme_and_language_choices() {
+        for theme in ThemeChoice::ALL {
+            for language in Language::ALL {
+                let prefs = UiPrefs { theme, language };
+                let data = serde_json::to_vec_pretty(&prefs.encode()).unwrap();
+                assert_eq!(UiPrefs::decode(&data), prefs);
+            }
+        }
+    }
+
+    #[test]
+    fn supports_legacy_theme_only_preferences() {
+        assert_eq!(
+            UiPrefs::decode(br#"{"theme":"dark"}"#),
+            UiPrefs {
+                theme: ThemeChoice::Dark,
+                language: Language::ZhCn,
+            }
+        );
+    }
+
+    #[test]
+    fn defaults_invalid_fields_independently() {
+        for data in [
+            br#"{"theme":"future","language":"en","unused":true}"#.as_slice(),
+            br#"{"theme":false,"language":"en"}"#,
+        ] {
+            assert_eq!(
+                UiPrefs::decode(data),
+                UiPrefs {
+                    theme: ThemeChoice::System,
+                    language: Language::En,
+                }
+            );
+        }
+        for data in [
+            br#"{"theme":"light","language":"future"}"#.as_slice(),
+            br#"{"theme":"light","language":[]}"#,
+        ] {
+            assert_eq!(
+                UiPrefs::decode(data),
+                UiPrefs {
+                    theme: ThemeChoice::Light,
+                    language: Language::ZhCn,
+                }
+            );
+        }
+        assert_eq!(UiPrefs::decode(b"invalid JSON"), UiPrefs::default());
+        assert_eq!(UiPrefs::decode(b"{}"), UiPrefs::default());
     }
 }

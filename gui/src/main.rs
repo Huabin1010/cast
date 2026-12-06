@@ -26,17 +26,18 @@ use gpui_kit::{
     WindowDecorations, WindowOptions, div, img, prelude::FluentBuilder as _, px, rgb,
 };
 
+mod locale;
 mod single_instance;
 mod theme_colors;
 mod tray;
 mod tray_icon;
 
+use locale::Language;
 use single_instance::Launch;
-use theme_colors::{Palette, ThemeChoice, apply_theme, load_theme_choice, save_theme_choice};
+use theme_colors::{Palette, ThemeChoice, UiPrefs, apply_theme};
 use tray::{TrayAction, TrayBridge, TrayReceiver, TraySnapshot, TrayState};
 
 const APP_ID: &str = "cast-gui";
-const APP_NAME: &str = "投屏中心";
 
 fn main() {
     let instance = match Launch::acquire() {
@@ -49,9 +50,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            cx.set_app_identity(APP_ID, APP_NAME);
+            let prefs = UiPrefs::load();
+            cx.set_app_identity(APP_ID, prefs.language.name());
             // 先按上次选择设定主题，避免窗口首次绘制时闪一下浅色。
-            apply_theme(load_theme_choice(), None, cx);
+            apply_theme(prefs.theme, None, cx);
             let options = WindowOptions {
                 app_id: Some(APP_ID.to_string()),
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -61,7 +63,7 @@ fn main() {
                 window_min_size: Some(gpui_kit::size(px(820.), px(560.))),
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(gpui_kit::TitlebarOptions {
-                    title: Some(APP_NAME.into()),
+                    title: Some(prefs.language.name().into()),
                     ..TitleBar::title_bar_options()
                 }),
                 ..TitleBar::window_options()
@@ -69,9 +71,9 @@ fn main() {
             gpui_kit::open_window(options, cx, |window, cx| {
                 let hub: Arc<dyn HubApi> = Arc::new(RealHub::new(ipc::hub_socket_path()));
                 let net: Arc<dyn NetmodeApi> = Arc::new(RealNetmode);
-                cx.new(|cx| CastApp::new(window, cx, hub, net, true))
+                cx.new(|cx| CastApp::new(window, cx, hub, net, prefs, true))
             })
-            .expect("打开投屏中心窗口失败");
+            .expect("cannot open the Cast Center window");
 
             if let Some(instance) = instance {
                 let (show_tx, mut show_rx) = futures::channel::mpsc::unbounded();
@@ -101,8 +103,31 @@ pub trait HubApi: Send + Sync {
 
 pub trait NetmodeApi: Send + Sync {
     fn current(&self) -> netmode::Status;
-    fn switch(&self, mode: &str) -> Result<String, String>;
+    fn switch(&self, mode: &str) -> Result<(), NetSwitchError>;
     fn path(&self) -> String;
+}
+
+pub enum NetSwitchError {
+    Launch(std::io::Error),
+    Cancelled,
+    Failed(Option<i32>, String),
+}
+
+impl NetSwitchError {
+    fn message(self, lang: Language) -> String {
+        match self {
+            Self::Launch(err) => lang.pick(
+                format!("无法执行 pkexec: {err}"),
+                format!("Cannot run pkexec: {err}"),
+            ),
+            Self::Cancelled => lang.pick("已取消授权", "Authorization cancelled").into(),
+            Self::Failed(_, detail) if !detail.is_empty() => detail,
+            Self::Failed(code, _) => lang.pick(
+                format!("网络模式切换失败，退出码 {code:?}"),
+                format!("Could not switch network mode (exit code {code:?})"),
+            ),
+        }
+    }
 }
 
 pub struct RealHub {
@@ -151,13 +176,11 @@ fn start_cast_hub() -> Result<(), String> {
             cmd.stderr(err);
         }
     }
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|err| format!("启动 cast-hub 失败: {err}"))
+    cmd.spawn().map(|_| ()).map_err(|err| err.to_string())
 }
 
 fn wait_for_hub(hub: &Arc<dyn HubApi>, attempts: u32) -> Result<Status, String> {
-    let mut last = "cast-hub 未响应".to_string();
+    let mut last = String::new();
     for _ in 0..attempts {
         match hub.status() {
             Ok(status) => return Ok(status),
@@ -165,7 +188,7 @@ fn wait_for_hub(hub: &Arc<dyn HubApi>, attempts: u32) -> Result<Status, String> 
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err(format!("投屏服务启动失败：{last}"))
+    Err(last)
 }
 
 pub struct RealNetmode;
@@ -175,29 +198,24 @@ impl NetmodeApi for RealNetmode {
         netmode::current()
     }
 
-    fn switch(&self, mode: &str) -> Result<String, String> {
+    fn switch(&self, mode: &str) -> Result<(), NetSwitchError> {
         let path = netmode_binary();
         let output = Command::new("pkexec")
             .arg(&path)
             .arg(mode)
             .output()
-            .map_err(|err| format!("无法执行 pkexec: {err}"))?;
+            .map_err(NetSwitchError::Launch)?;
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if output.status.success() {
-            if stdout.is_empty() {
-                Ok("切换完成".into())
-            } else {
-                Ok(stdout)
-            }
+            Ok(())
         } else if output.status.code() == Some(126) {
-            Err("已取消授权".into())
-        } else if !stderr.is_empty() {
-            Err(stderr)
-        } else if !stdout.is_empty() {
-            Err(stdout)
+            Err(NetSwitchError::Cancelled)
         } else {
-            Err(format!("切换失败，退出码 {:?}", output.status.code()))
+            Err(NetSwitchError::Failed(
+                output.status.code(),
+                if stderr.is_empty() { stdout } else { stderr },
+            ))
         }
     }
 
@@ -239,8 +257,6 @@ fn netmode_binary() -> String {
 struct ReceiverCard {
     id: &'static str,
     tag: &'static str,
-    title: &'static str,
-    hint: &'static str,
     accent: u32,
 }
 
@@ -248,29 +264,21 @@ const RECEIVERS: [ReceiverCard; 4] = [
     ReceiverCard {
         id: "receiver-airplay",
         tag: config::AIRPLAY,
-        title: "AirPlay",
-        hint: "iPhone / iPad / Mac 镜像与投音频",
         accent: 0x3b6fd4,
     },
     ReceiverCard {
         id: "receiver-dlna",
         tag: config::DLNA,
-        title: "DLNA",
-        hint: "安卓、Windows 与影音 App 推送",
         accent: 0x2f9e6b,
     },
     ReceiverCard {
         id: "receiver-miracast",
         tag: config::MIRACAST,
-        title: "Miracast",
-        hint: "Wi-Fi 直连投屏，需要 cast-p2pd",
         accent: 0xa266d8,
     },
     ReceiverCard {
         id: "receiver-lelink",
         tag: config::LELINK,
-        title: "模拟电视",
-        hint: "小米系统投屏 · 同一局域网，无需 Wi-Fi 直连",
         accent: 0xc47331,
     },
 ];
@@ -310,23 +318,35 @@ impl Page {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self, lang: Language) -> &'static str {
         match self {
-            Page::Home => "首页",
-            Page::Receivers => "接收端",
-            Page::Network => "网络模式",
-            Page::Settings => "接收设置",
-            Page::Logs => "运行日志",
+            Page::Home => lang.pick("首页", "Home"),
+            Page::Receivers => lang.pick("接收端", "Receivers"),
+            Page::Network => lang.pick("网络模式", "Network"),
+            Page::Settings => lang.pick("接收设置", "Settings"),
+            Page::Logs => lang.pick("运行日志", "Logs"),
         }
     }
 
-    fn subtitle(self) -> &'static str {
+    fn subtitle(self, lang: Language) -> &'static str {
         match self {
-            Page::Home => "快捷管理接收端与网络模式，更多功能请使用左侧菜单",
-            Page::Receivers => "管理接收服务与投屏窗口模式",
-            Page::Network => "在 Wi-Fi 上网与 Miracast 投屏模式之间切换",
-            Page::Settings => "修改设备名称与 DLNA 端口",
-            Page::Logs => "查看 cast-hub 的运行日志",
+            Page::Home => lang.pick(
+                "快捷管理接收端与网络模式，更多功能请使用左侧菜单",
+                "Quick access to receivers and network modes",
+            ),
+            Page::Receivers => lang.pick(
+                "管理接收服务与投屏窗口模式",
+                "Manage receivers and casting window modes",
+            ),
+            Page::Network => lang.pick(
+                "在 Wi-Fi 上网与 Miracast 投屏模式之间切换",
+                "Switch between Wi-Fi access and Miracast casting",
+            ),
+            Page::Settings => lang.pick(
+                "管理设备、启动和界面偏好",
+                "Manage device, startup, and appearance preferences",
+            ),
+            Page::Logs => lang.pick("查看 cast-hub 的运行日志", "View cast-hub logs"),
         }
     }
 
@@ -358,7 +378,8 @@ pub struct CastApp {
     tray: Option<TrayBridge>,
     page: Page,
     sidebar_collapsed: bool,
-    theme_choice: ThemeChoice,
+    prefs: UiPrefs,
+    persist_prefs: bool,
     /// 跟随系统外观时，系统主题变化需要重新应用。
     _appearance_subscription: Option<Subscription>,
 }
@@ -437,12 +458,13 @@ impl CastApp {
         cx: &mut Context<Self>,
         hub: Arc<dyn HubApi>,
         net: Arc<dyn NetmodeApi>,
+        prefs: UiPrefs,
         start_tasks: bool,
     ) -> Self {
         let cfg = Config::load().unwrap_or_default();
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如: 客厅电视")
+                .placeholder(device_name_placeholder(prefs.language))
                 .default_value(cfg.name.clone())
         });
         let port_input = cx.new(|cx| {
@@ -454,11 +476,6 @@ impl CastApp {
             .svg_renderer()
             .render_single_frame(include_bytes!("../../assets/cast.svg"), 2.0)
             .ok();
-        let theme_choice = if start_tasks {
-            load_theme_choice()
-        } else {
-            ThemeChoice::System
-        };
         let mut app = Self {
             hub,
             net,
@@ -474,20 +491,21 @@ impl CastApp {
             port_input,
             brand_icon,
             tray: if start_tasks {
-                TrayBridge::start()
+                TrayBridge::start(prefs.language)
             } else {
                 None
             },
             page: Page::Home,
             sidebar_collapsed: false,
-            theme_choice,
+            prefs,
+            persist_prefs: start_tasks,
             _appearance_subscription: None,
         };
         if start_tasks {
-            apply_theme(theme_choice, Some(window), cx);
+            apply_theme(prefs.theme, Some(window), cx);
             app._appearance_subscription =
                 Some(cx.observe_window_appearance(window, |this, window, cx| {
-                    if this.theme_choice == ThemeChoice::System {
+                    if this.prefs.theme == ThemeChoice::System {
                         apply_theme(ThemeChoice::System, Some(window), cx);
                         cx.notify();
                     }
@@ -511,12 +529,32 @@ impl CastApp {
     }
 
     fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
-        if self.theme_choice == choice {
+        if self.prefs.theme == choice {
             return;
         }
-        self.theme_choice = choice;
+        self.prefs.theme = choice;
         apply_theme(choice, Some(window), cx);
-        save_theme_choice(choice);
+        self.save_ui_prefs();
+        cx.notify();
+    }
+
+    fn save_ui_prefs(&self) {
+        if self.persist_prefs {
+            self.prefs.save();
+        }
+    }
+
+    fn set_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prefs.language == language {
+            return;
+        }
+        self.prefs.language = language;
+        self.save_ui_prefs();
+        window.set_window_title(language.name());
+        self.name_input.update(cx, |input, cx| {
+            input.set_placeholder(device_name_placeholder(language), window, cx);
+        });
+        self.sync_tray();
         cx.notify();
     }
 
@@ -613,12 +651,19 @@ impl CastApp {
                     .iter()
                     .map(|card| format!("{verb} {}", card.tag))
                     .collect();
-                let message = if enabled {
-                    "已启用全部接收端"
-                } else {
-                    "已关闭全部接收端"
-                };
-                self.run_commands(lines, Some(message.into()), window, cx);
+                self.run_commands(
+                    lines,
+                    move |lang: Language| {
+                        if enabled {
+                            lang.pick("已启用全部接收端", "All receivers enabled")
+                        } else {
+                            lang.pick("已关闭全部接收端", "All receivers disabled")
+                        }
+                        .into()
+                    },
+                    window,
+                    cx,
+                );
             }
         }
     }
@@ -645,9 +690,13 @@ impl CastApp {
     }
 
     fn sync_tray(&self) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
+        if let Some(tray) = &self.tray {
+            tray.update(self.tray_snapshot());
+        }
+    }
+
+    fn tray_snapshot(&self) -> TraySnapshot {
+        let lang = self.prefs.language;
         let (summary, detail) = self.status_summary();
         let state = if self.status.is_some() {
             if self
@@ -668,7 +717,7 @@ impl CastApp {
         let owner = self
             .status
             .as_ref()
-            .map(|status| owner_label(&status.owner).to_string())
+            .map(|status| lang.receiver_name(&status.owner).to_string())
             .unwrap_or_default();
         let device = self
             .status
@@ -678,11 +727,7 @@ impl CastApp {
         let network = self
             .net_status
             .as_ref()
-            .map(|status| {
-                let mode = status.display_text();
-                let mode = mode.lines().next().unwrap_or_default().trim();
-                format!("{} · {mode}", network_title(Some(status)))
-            })
+            .map(|status| network_title(lang, Some(status)).to_string())
             .unwrap_or_default();
         let receivers = RECEIVERS
             .iter()
@@ -690,14 +735,19 @@ impl CastApp {
                 let receiver = self.receiver(card.tag);
                 TrayReceiver {
                     tag: card.tag,
-                    title: card.title,
+                    title: lang.receiver_name(card.tag),
                     enabled: receiver.map(|receiver| receiver.enabled).unwrap_or(false),
                     owner: receiver.map(|receiver| receiver.owner).unwrap_or(false),
-                    state: state_text(receiver),
+                    state: if self.miracast_blocked(card.tag) {
+                        lang.pick("无网卡", "No Wi-Fi adapter")
+                    } else {
+                        state_text(lang, receiver)
+                    },
                 }
             })
             .collect();
-        tray.update(TraySnapshot {
+        TraySnapshot {
+            language: lang,
             state,
             summary: summary.to_string(),
             detail,
@@ -705,7 +755,7 @@ impl CastApp {
             owner,
             network,
             receivers,
-        });
+        }
     }
 
     fn apply_status(
@@ -746,7 +796,7 @@ impl CastApp {
     fn run_commands(
         &mut self,
         lines: Vec<String>,
-        success_message: Option<String>,
+        success_message: impl FnOnce(Language) -> String + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -756,7 +806,7 @@ impl CastApp {
     fn run_commands_with(
         &mut self,
         lines: Vec<String>,
-        success_message: Option<String>,
+        success_message: impl FnOnce(Language) -> String + 'static,
         receiver: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -790,8 +840,8 @@ impl CastApp {
                 }
                 if let Some(err) = first_error {
                     this.toast_error(err, window, cx);
-                } else if let Some(message) = success_message {
-                    this.toast_success(message, window, cx);
+                } else {
+                    this.toast_success(success_message(this.prefs.language), window, cx);
                 }
                 this.apply_status(status, window, cx);
                 cx.notify();
@@ -812,17 +862,30 @@ impl CastApp {
             return;
         }
         if enabled && self.miracast_blocked(tag) {
-            self.toast_warning("未检测到无线网卡，Miracast 无法开启", window, cx);
+            self.toast_warning(
+                self.prefs.language.pick(
+                    "未检测到无线网卡，Miracast 无法开启",
+                    "Miracast requires a Wi-Fi adapter",
+                ),
+                window,
+                cx,
+            );
             return;
         }
         let verb = if enabled { "enable" } else { "disable" };
-        let label = config::tag_title(tag);
-        let action = if enabled { "已启用" } else { "已关闭" };
         self.set_receiver_pending(tag, Some(enabled));
         cx.notify();
         self.run_commands_with(
             vec![format!("{verb} {tag}")],
-            Some(format!("{action} {label}")),
+            move |lang| {
+                let name = lang.receiver_name(tag);
+                let action = if enabled {
+                    lang.pick("已启用", "Enabled")
+                } else {
+                    lang.pick("已关闭", "Disabled")
+                };
+                format!("{action} {name}")
+            },
             Some(tag),
             window,
             cx,
@@ -860,11 +923,15 @@ impl CastApp {
                 "set window-default {}",
                 if on { "fullscreen" } else { "window" }
             )],
-            Some(if on {
-                "已开启默认全屏".into()
-            } else {
-                "已切换为默认窗口模式".into()
-            }),
+            move |lang| {
+                if on {
+                    lang.pick("已开启默认全屏", "Fullscreen is now the default")
+                        .into()
+                } else {
+                    lang.pick("已切换为默认窗口模式", "Windowed mode is now the default")
+                        .into()
+                }
+            },
             window,
             cx,
         );
@@ -881,11 +948,21 @@ impl CastApp {
         }
         self.run_commands(
             vec![format!("set overlay {}", if on { "on" } else { "off" })],
-            Some(if on {
-                "已显示分辨率与帧率".into()
-            } else {
-                "已关闭分辨率与帧率显示".into()
-            }),
+            move |lang| {
+                if on {
+                    lang.pick(
+                        "已显示分辨率与帧率",
+                        "Resolution and frame rate overlay enabled",
+                    )
+                    .into()
+                } else {
+                    lang.pick(
+                        "已关闭分辨率与帧率显示",
+                        "Resolution and frame rate overlay disabled",
+                    )
+                    .into()
+                }
+            },
             window,
             cx,
         );
@@ -908,7 +985,12 @@ impl CastApp {
             let label = quality.as_str();
             self.run_commands(
                 vec![format!("set lelink-quality {label}")],
-                Some(format!("已选择 {label}，重新连接模拟电视后生效")),
+                move |lang| {
+                    lang.pick(
+                        format!("已选择 {label}，重新连接模拟电视后生效"),
+                        format!("Selected {label}. Reconnect LeLink to apply."),
+                    )
+                },
                 window,
                 cx,
             );
@@ -921,11 +1003,14 @@ impl CastApp {
         }
         self.run_commands(
             vec![format!("set autostart {}", if on { "on" } else { "off" })],
-            Some(if on {
-                "已开启开机启动".into()
-            } else {
-                "已关闭开机启动".into()
-            }),
+            move |lang| {
+                if on {
+                    lang.pick("已开启开机启动", "Start at login enabled").into()
+                } else {
+                    lang.pick("已关闭开机启动", "Start at login disabled")
+                        .into()
+                }
+            },
             window,
             cx,
         );
@@ -945,11 +1030,14 @@ impl CastApp {
                 "set silent-start {}",
                 if on { "on" } else { "off" }
             )],
-            Some(if on {
-                "已开启静默启动".into()
-            } else {
-                "已关闭静默启动".into()
-            }),
+            move |lang| {
+                if on {
+                    lang.pick("已开启静默启动", "Silent startup enabled").into()
+                } else {
+                    lang.pick("已关闭静默启动", "Silent startup disabled")
+                        .into()
+                }
+            },
             window,
             cx,
         );
@@ -965,30 +1053,54 @@ impl CastApp {
         if self.window_mode(tag) == mode {
             return;
         }
-        let label = config::tag_title(tag);
         self.run_commands(
             vec![format!("set window {tag} {}", mode.as_str())],
-            Some(format!("{label} 窗口模式已更新")),
+            move |lang| {
+                let label = lang.receiver_name(tag);
+                lang.pick(
+                    format!("{label} 窗口模式已更新"),
+                    format!("{label} window mode updated"),
+                )
+            },
             window,
             cx,
         );
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.prefs.language;
         let name = self.name_input.read(cx).value().trim().to_string();
         let port_text = self.port_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.toast_warning("设备名不能为空", window, cx);
+            self.toast_warning(
+                lang.pick("设备名不能为空", "Device name cannot be empty"),
+                window,
+                cx,
+            );
             return;
         }
         if name.contains('\n') || name.contains('\r') {
-            self.toast_warning("设备名不能包含换行", window, cx);
+            self.toast_warning(
+                lang.pick(
+                    "设备名不能包含换行",
+                    "Device name cannot contain line breaks",
+                ),
+                window,
+                cx,
+            );
             return;
         }
         let port: u16 = match port_text.parse() {
             Ok(port) if port > 0 => port,
             _ => {
-                self.toast_warning("DLNA 端口必须在 1-65535 之间", window, cx);
+                self.toast_warning(
+                    lang.pick(
+                        "DLNA 端口必须在 1-65535 之间",
+                        "DLNA port must be between 1 and 65535",
+                    ),
+                    window,
+                    cx,
+                );
                 return;
             }
         };
@@ -1001,10 +1113,15 @@ impl CastApp {
             lines.push(format!("set dlna-port {port}"));
         }
         if lines.is_empty() {
-            self.toast_info("设置没有变化", window, cx);
+            self.toast_info(lang.pick("设置没有变化", "No changes to save"), window, cx);
             return;
         }
-        self.run_commands(lines, Some("设置已保存".into()), window, cx);
+        self.run_commands(
+            lines,
+            |lang| lang.pick("设置已保存", "Settings saved").into(),
+            window,
+            cx,
+        );
     }
 
     fn switch_network(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1012,7 +1129,13 @@ impl CastApp {
             return;
         }
         self.net_busy = true;
-        self.toast_info("正在切换网络模式…", window, cx);
+        self.toast_info(
+            self.prefs
+                .language
+                .pick("正在切换网络模式…", "Switching network mode…"),
+            window,
+            cx,
+        );
         let net = self.net.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_spawn(async move { net.switch(mode) }).await;
@@ -1022,9 +1145,17 @@ impl CastApp {
             let status = cx.background_spawn(async move { net.current() }).await;
             this.update_in(cx, |this, window, cx| {
                 this.net_busy = false;
+                let lang = this.prefs.language;
                 match result {
-                    Ok(message) => this.toast_success(message, window, cx),
-                    Err(err) => this.toast_error(err, window, cx),
+                    Ok(()) => this.toast_success(
+                        lang.pick("网络模式已切换", "Network mode switched"),
+                        window,
+                        cx,
+                    ),
+                    Err(NetSwitchError::Cancelled) => {
+                        this.toast_info(NetSwitchError::Cancelled.message(lang), window, cx)
+                    }
+                    Err(err) => this.toast_error(err.message(lang), window, cx),
                 }
                 this.net_status = Some(status);
                 this.sync_tray();
@@ -1056,7 +1187,14 @@ impl CastApp {
             return;
         }
         self.service_busy = true;
-        self.toast_info("正在启动投屏接收服务（cast-hub）…", window, cx);
+        self.toast_info(
+            self.prefs.language.pick(
+                "正在启动投屏接收服务（cast-hub）…",
+                "Starting the cast-hub receiver service…",
+            ),
+            window,
+            cx,
+        );
         self.spawn_service_start(window, cx);
     }
 
@@ -1074,7 +1212,14 @@ impl CastApp {
                         return false;
                     }
                     this.service_busy = true;
-                    this.toast_info("投屏接收服务未运行，正在自动启动…", window, cx);
+                    this.toast_info(
+                        this.prefs.language.pick(
+                            "投屏接收服务未运行，正在自动启动…",
+                            "The receiver service is offline. Starting it now…",
+                        ),
+                        window,
+                        cx,
+                    );
                     cx.notify();
                     true
                 })
@@ -1122,17 +1267,28 @@ impl CastApp {
         match result {
             Ok(status) => {
                 self.apply_status(Ok(status), window, cx);
-                self.toast_success("投屏接收服务已启动", window, cx);
+                self.toast_success(
+                    self.prefs
+                        .language
+                        .pick("投屏接收服务已启动", "Receiver service started"),
+                    window,
+                    cx,
+                );
             }
             Err(err) => {
                 self.apply_status(Err(err.clone()), window, cx);
-                self.toast_error(err, window, cx);
+                let title = self
+                    .prefs
+                    .language
+                    .pick("投屏服务启动失败", "Could not start the receiver service");
+                self.toast_error(format!("{title}: {err}"), window, cx);
             }
         }
         cx.notify();
     }
 
     fn open_config_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.prefs.language;
         let path = config::path();
         let dir = path
             .parent()
@@ -1140,13 +1296,25 @@ impl CastApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
         match Command::new("xdg-open").arg(&dir).spawn() {
-            Ok(_) => self.toast_success(format!("已打开 {}", dir.display()), window, cx),
-            Err(err) => self.toast_error(format!("打开配置目录失败: {err}"), window, cx),
+            Ok(_) => self.toast_success(
+                format!("{} {}", lang.pick("已打开", "Opened"), dir.display()),
+                window,
+                cx,
+            ),
+            Err(err) => self.toast_error(
+                lang.pick(
+                    format!("打开配置目录失败: {err}"),
+                    format!("Cannot open the config folder: {err}"),
+                ),
+                window,
+                cx,
+            ),
         }
         cx.notify();
     }
 
     fn title_bar(&self, c: &Palette) -> AnyElement {
+        let lang = self.prefs.language;
         TitleBar::new()
             .bg(c.card)
             .border_color(c.border)
@@ -1161,19 +1329,23 @@ impl CastApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("投屏中心"),
+                            .child(lang.name()),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(c.muted)
-                            .child("AirPlay · DLNA · Miracast · 模拟电视"),
+                            .child(lang.pick(
+                                "AirPlay · DLNA · Miracast · 模拟电视",
+                                "AirPlay · DLNA · Miracast · LeLink",
+                            )),
                     ),
             )
             .into_any_element()
     }
 
     fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let target_width = if self.sidebar_collapsed {
             px(SIDEBAR_COLLAPSED_WIDTH)
@@ -1204,7 +1376,7 @@ impl CastApp {
                 .text_size(px(16.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(c.on_accent)
-                .child("投")
+                .child(lang.pick("投", "C"))
                 .into_any_element(),
         };
 
@@ -1225,9 +1397,9 @@ impl CastApp {
                     .items_center()
                     .justify_center()
                     .when(self.sidebar_collapsed, |this| {
-                        this.tooltip(|_window, cx| {
+                        this.tooltip(move |_window, cx| {
                             cx.new(|_| SidebarTooltip {
-                                label: "投屏中心".into(),
+                                label: lang.name().into(),
                             })
                             .into()
                         })
@@ -1251,14 +1423,14 @@ impl CastApp {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("投屏中心"),
+                            .child(lang.name()),
                     )
                     .child(
                         div()
                             .line_height(px(13.))
                             .text_size(px(10.))
                             .text_color(c.muted)
-                            .child("Cast Hub"),
+                            .child(lang.pick("Cast Hub", "Screen Casting")),
                     ),
             );
 
@@ -1288,9 +1460,9 @@ impl CastApp {
             );
 
         let toggle_label = if reveal > 0.5 {
-            "收起菜单"
+            lang.pick("收起菜单", "Collapse menu")
         } else {
-            "展开菜单"
+            lang.pick("展开菜单", "Expand menu")
         };
         let toggle = div()
             .id("sidebar-toggle")
@@ -1307,9 +1479,9 @@ impl CastApp {
             .text_color(c.body)
             .hover(|this| this.bg(c.hover).text_color(c.text))
             .when(self.sidebar_collapsed, |this| {
-                this.tooltip(|_window, cx| {
+                this.tooltip(move |_window, cx| {
                     cx.new(|_| SidebarTooltip {
-                        label: "展开菜单".into(),
+                        label: lang.pick("展开菜单", "Expand menu").into(),
                     })
                     .into()
                 })
@@ -1391,6 +1563,7 @@ impl CastApp {
     }
 
     fn nav_item(&self, page: Page, reveal: f32, cx: &mut Context<Self>) -> AnyElement {
+        let title = page.title(self.prefs.language);
         let c = Palette::get(cx);
         let active = self.page == page;
         let fg = if active { c.blue } else { c.body };
@@ -1420,7 +1593,7 @@ impl CastApp {
             .when(self.sidebar_collapsed, |this| {
                 this.tooltip(move |_window, cx| {
                     cx.new(|_| SidebarTooltip {
-                        label: page.title().into(),
+                        label: title.into(),
                     })
                     .into()
                 })
@@ -1441,7 +1614,7 @@ impl CastApp {
                     .flex_shrink_0()
                     .pl(px(2.))
                     .opacity(reveal)
-                    .child(page.title()),
+                    .child(title),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.page != page {
@@ -1484,13 +1657,13 @@ impl CastApp {
                             .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(c.text)
-                            .child(self.page.title()),
+                            .child(self.page.title(self.prefs.language)),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(c.muted)
-                            .child(self.page.subtitle()),
+                            .child(self.page.subtitle(self.prefs.language)),
                     ),
             )
             .child(
@@ -1525,6 +1698,7 @@ impl CastApp {
     }
 
     fn home_alerts(&self) -> Option<AnyElement> {
+        let lang = self.prefs.language;
         let detail = self.conn_error.clone();
         let net_conflict = self.net_status.as_ref().map(|status| status.mode.as_str())
             == Some(netmode::MODE_CONFLICT);
@@ -1534,22 +1708,28 @@ impl CastApp {
 
         let mut alerts = div().flex().flex_col().gap_2();
         if let Some(detail) = detail {
-            alerts =
-                alerts.child(Alert::error("home-hub-alert", detail).title("无法连接 cast-hub"));
+            alerts = alerts.child(
+                Alert::error("home-hub-alert", detail)
+                    .title(lang.pick("无法连接 cast-hub", "Cannot connect to cast-hub")),
+            );
         }
         if net_conflict {
             alerts = alerts.child(
                 Alert::warning(
                     "home-net-alert",
-                    "当前无线网卡处于冲突状态，请到网络模式页处理",
+                    lang.pick(
+                        "当前无线网卡处于冲突状态，请到网络模式页处理",
+                        "Resolve the Wi-Fi adapter conflict on the Network page.",
+                    ),
                 )
-                .title("网络模式冲突"),
+                .title(lang.pick("网络模式冲突", "Network conflict")),
             );
         }
         Some(alerts.into_any_element())
     }
 
     fn quick_receivers(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let connected = self.connected();
         let rows = RECEIVERS
@@ -1562,22 +1742,22 @@ impl CastApp {
                 let blocked = self.miracast_blocked(card.tag);
                 let checked = pending.unwrap_or(if blocked { false } else { enabled });
                 let hint = if blocked {
-                    "需要无线网卡才能开启"
+                    lang.pick("需要无线网卡才能开启", "Requires a Wi-Fi adapter")
                 } else {
-                    card.hint
+                    lang.receiver_hint(card.tag)
                 };
                 let state_tag = if let Some(target) = pending {
-                    receiver_busy_chip(card.tag, target, &c)
+                    receiver_busy_chip(lang, card.tag, target, &c)
                 } else if blocked {
-                    status_chip(Tone::Warning, "无网卡", &c)
+                    status_chip(Tone::Warning, lang.pick("无网卡", "No Wi-Fi adapter"), &c)
                 } else if !enabled {
-                    status_chip(Tone::Neutral, "已关闭", &c)
+                    status_chip(Tone::Neutral, lang.pick("已关闭", "Off"), &c)
                 } else if is_owner {
-                    status_chip(Tone::Success, "投屏中", &c)
+                    status_chip(Tone::Success, lang.pick("投屏中", "Casting"), &c)
                 } else if receiver.map(|r| r.state == "suspended").unwrap_or(false) {
-                    status_chip(Tone::Warning, "已暂停", &c)
+                    status_chip(Tone::Warning, lang.pick("已暂停", "Paused"), &c)
                 } else {
-                    status_chip(Tone::Info, "待连接", &c)
+                    status_chip(Tone::Info, lang.pick("待连接", "Ready"), &c)
                 };
 
                 div()
@@ -1611,7 +1791,7 @@ impl CastApp {
                                         div()
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(card.title),
+                                            .child(lang.receiver_name(card.tag)),
                                     )
                                     .child(
                                         div()
@@ -1651,13 +1831,13 @@ impl CastApp {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("接收端快捷开关"),
+                            .child(lang.pick("接收端快捷开关", "Receiver shortcuts")),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(c.muted)
-                            .child("详细状态见「接收端」"),
+                            .child(lang.pick("详细状态见「接收端」", "See Receivers for details")),
                     ),
             )
             .p_4()
@@ -1671,10 +1851,11 @@ impl CastApp {
     }
 
     fn quick_network(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let net = self.net_status.clone();
-        let net_title = network_title(net.as_ref());
-        let net_hint = network_hint(net.as_ref());
+        let net_title = network_title(lang, net.as_ref());
+        let net_hint = network_hint(lang, net.as_ref());
         let iface = net
             .as_ref()
             .map(|status| status.interface.clone())
@@ -1686,11 +1867,13 @@ impl CastApp {
         let net_mode = net.as_ref().map(|s| s.mode.clone()).unwrap_or_default();
         let net_available = net.is_some();
         let net_tag = match net_mode.as_str() {
-            netmode::MODE_WIFI => status_chip(Tone::Info, "Wi-Fi 上网", &c),
-            netmode::MODE_MIRACAST => status_chip(Tone::Success, "Miracast 投屏", &c),
-            netmode::MODE_CONFLICT => status_chip(Tone::Danger, "冲突", &c),
-            netmode::MODE_UNKNOWN => status_chip(Tone::Danger, "无网卡", &c),
-            _ => status_chip(Tone::Neutral, "检测中", &c),
+            netmode::MODE_WIFI => status_chip(Tone::Info, lang.pick("Wi-Fi 上网", "Wi-Fi"), &c),
+            netmode::MODE_MIRACAST => status_chip(Tone::Success, "Miracast", &c),
+            netmode::MODE_CONFLICT => status_chip(Tone::Danger, lang.pick("冲突", "Conflict"), &c),
+            netmode::MODE_UNKNOWN => {
+                status_chip(Tone::Danger, lang.pick("无网卡", "No Wi-Fi adapter"), &c)
+            }
+            _ => status_chip(Tone::Neutral, lang.pick("检测中", "Checking…"), &c),
         };
 
         GroupBox::new()
@@ -1706,7 +1889,7 @@ impl CastApp {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("网络模式"),
+                            .child(Page::Network.title(lang)),
                     )
                     .child(net_tag),
             )
@@ -1787,16 +1970,21 @@ impl CastApp {
                     .bg(c.card)
                     .border_color(c.border)
                     .left(if iface.is_empty() {
-                        status_metric("网卡", "未检测到", Tone::Danger, &c)
+                        status_metric(
+                            lang.pick("网卡", "Adapter"),
+                            lang.pick("未检测到", "Not found"),
+                            Tone::Danger,
+                            &c,
+                        )
                     } else {
-                        status_metric("网卡", iface, Tone::Neutral, &c)
+                        status_metric(lang.pick("网卡", "Adapter"), iface, Tone::Neutral, &c)
                     })
                     .right(status_metric(
                         "cast-p2pd",
                         if p2pd_active {
-                            "运行中"
+                            lang.pick("运行中", "Running")
                         } else {
-                            "未运行"
+                            lang.pick("未运行", "Stopped")
                         },
                         if p2pd_active {
                             Tone::Success
@@ -1805,12 +1993,17 @@ impl CastApp {
                         },
                         &c,
                     ))
-                    .right(div().text_color(c.muted).child("详情见「网络模式」")),
+                    .right(
+                        div()
+                            .text_color(c.muted)
+                            .child(lang.pick("详情见「网络模式」", "See Network for details")),
+                    ),
             )
             .into_any_element()
     }
 
     fn bottom_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         div()
             .flex()
@@ -1829,7 +2022,10 @@ impl CastApp {
                 div()
                     .text_size(px(12.))
                     .text_color(c.muted)
-                    .child("设备设置、运行日志等更多功能在左侧菜单中"),
+                    .child(lang.pick(
+                        "设备设置、运行日志等更多功能在左侧菜单中",
+                        "Use the sidebar for settings and logs",
+                    )),
             )
             .child(
                 div()
@@ -1840,11 +2036,11 @@ impl CastApp {
                         Button::new("start-service")
                             .primary()
                             .label(if self.service_busy {
-                                "正在启动…"
+                                lang.pick("正在启动…", "Starting…")
                             } else if self.connected() {
-                                "服务已运行"
+                                lang.pick("服务已运行", "Service running")
                             } else {
-                                "启动投屏服务"
+                                lang.pick("启动投屏服务", "Start service")
                             })
                             .disabled(self.service_busy || self.connected())
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1854,7 +2050,7 @@ impl CastApp {
                     .child(
                         Button::new("open-config")
                             .secondary()
-                            .label("配置目录")
+                            .label(lang.pick("配置目录", "Config folder"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_config_dir(window, cx);
                             })),
@@ -1862,7 +2058,7 @@ impl CastApp {
                     .child(
                         Button::new("quit")
                             .secondary()
-                            .label("退出")
+                            .label(lang.pick("退出", "Quit"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.quit();
                             })),
@@ -1872,6 +2068,7 @@ impl CastApp {
     }
 
     fn receiver_cards(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let connected = self.connected();
         let mut render_card = |card: &ReceiverCard| {
@@ -1888,14 +2085,14 @@ impl CastApp {
                 state_tone(receiver)
             };
             let state_label = if blocked {
-                "无网卡"
+                lang.pick("无网卡", "No Wi-Fi adapter")
             } else {
-                state_text(receiver)
+                state_text(lang, receiver)
             };
             let hint = if blocked {
-                "需要无线网卡才能开启"
+                lang.pick("需要无线网卡才能开启", "Requires a Wi-Fi adapter")
             } else {
-                card.hint
+                lang.receiver_hint(tag)
             };
             div()
                 .id(SharedString::from(format!("receiver-card-{tag}")))
@@ -1935,7 +2132,7 @@ impl CastApp {
                                         .text_size(px(16.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(c.text)
-                                        .child(card.title),
+                                        .child(lang.receiver_name(tag)),
                                 ),
                         )
                         .child(receiver_toggle(
@@ -1965,7 +2162,7 @@ impl CastApp {
                         .items_center()
                         .gap_2()
                         .when_some(pending, |this, target| {
-                            this.child(receiver_busy_chip(tag, target, &c))
+                            this.child(receiver_busy_chip(lang, tag, target, &c))
                         })
                         .when(pending.is_none(), |this| {
                             this.child(status_chip(tone, state_label, &c))
@@ -1975,7 +2172,7 @@ impl CastApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(c.green)
-                                    .child("当前投屏"),
+                                    .child(lang.pick("当前投屏", "Active source")),
                             )
                         }),
                 )
@@ -1999,19 +2196,26 @@ impl CastApp {
     }
 
     fn window_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let connected = self.connected();
         let cfg = self.status.as_ref().map(|status| &status.config);
         let default_fullscreen = cfg.map(|cfg| cfg.default_fullscreen).unwrap_or(false);
         let default_detail = if default_fullscreen {
-            "跟随全局的接收端将直接全屏打开"
+            lang.pick(
+                "跟随全局的接收端将直接全屏打开",
+                "Receivers using the default open fullscreen",
+            )
         } else {
-            "跟随全局的接收端将以窗口模式打开"
+            lang.pick(
+                "跟随全局的接收端将以窗口模式打开",
+                "Receivers using the default open in a window",
+            )
         };
         let default_tag = if default_fullscreen {
-            status_chip(Tone::Success, "全屏", &c)
+            status_chip(Tone::Success, lang.pick("全屏", "Fullscreen"), &c)
         } else {
-            status_chip(Tone::Neutral, "窗口", &c)
+            status_chip(Tone::Neutral, lang.pick("窗口", "Windowed"), &c)
         };
 
         let mut rows = Vec::new();
@@ -2019,28 +2223,32 @@ impl CastApp {
             let mode = self.window_mode(card.tag);
             let resolved = cfg.map(|cfg| cfg.fullscreen_for(card.tag)).unwrap_or(false);
             let hint = match mode {
-                config::WindowMode::Follow => format!(
-                    "跟随全局（当前：{}）",
-                    if resolved { "全屏" } else { "窗口" }
-                ),
-                config::WindowMode::Fullscreen => "固定全屏打开".to_string(),
-                config::WindowMode::Window => "固定窗口模式".to_string(),
+                config::WindowMode::Follow if resolved => {
+                    lang.pick("跟随全局（当前：全屏）", "Default: fullscreen")
+                }
+                config::WindowMode::Follow => {
+                    lang.pick("跟随全局（当前：窗口）", "Default: windowed")
+                }
+                config::WindowMode::Fullscreen => {
+                    lang.pick("固定全屏打开", "Always open fullscreen")
+                }
+                config::WindowMode::Window => lang.pick("固定窗口模式", "Always open in a window"),
             };
             let mut buttons = Vec::new();
             for (choice, label, id) in [
                 (
                     config::WindowMode::Follow,
-                    "跟随全局",
+                    lang.pick("跟随全局", "Default"),
                     format!("window-mode-{}-follow", card.tag),
                 ),
                 (
                     config::WindowMode::Fullscreen,
-                    "全屏",
+                    lang.pick("全屏", "Fullscreen"),
                     format!("window-mode-{}-fullscreen", card.tag),
                 ),
                 (
                     config::WindowMode::Window,
-                    "窗口",
+                    lang.pick("窗口", "Windowed"),
                     format!("window-mode-{}-window", card.tag),
                 ),
             ] {
@@ -2088,7 +2296,7 @@ impl CastApp {
                                             .text_size(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(c.text)
-                                            .child(card.title),
+                                            .child(lang.receiver_name(card.tag)),
                                     )
                                     .child(
                                         div().text_size(px(11.)).text_color(c.muted).child(hint),
@@ -2112,7 +2320,7 @@ impl CastApp {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("投屏窗口"),
+                            .child(lang.pick("投屏窗口", "Casting window")),
                     )
                     .child(default_tag),
             )
@@ -2140,7 +2348,7 @@ impl CastApp {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c.text)
-                                    .child("默认全屏打开"),
+                                    .child(lang.pick("默认全屏打开", "Open fullscreen by default")),
                             )
                             .child(
                                 div()
@@ -2167,20 +2375,24 @@ impl CastApp {
                     .line_height(px(16.))
                     .text_color(c.muted)
                     .child(
-                        "修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 和模拟电视于下一次投屏生效",
+                        lang.pick("修改 AirPlay / DLNA 窗口模式会重启对应接收端（正在投屏会断开）；Miracast 和模拟电视于下一次投屏生效", "Changing the AirPlay or DLNA window mode restarts that receiver and disconnects any active cast. Changes for Miracast and LeLink apply on the next connection."),
                     ),
             )
             .into_any_element()
     }
 
     fn net_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let net = self.net_status.clone();
-        let net_title = network_title(net.as_ref());
+        let net_title = network_title(lang, net.as_ref());
         let net_detail = net
             .as_ref()
-            .map(netmode::Status::display_text)
-            .unwrap_or_else(|| "等待 cast-netmode 状态".to_string());
+            .map(|status| network_details(lang, status))
+            .unwrap_or_else(|| {
+                lang.pick("等待 cast-netmode 状态", "Waiting for cast-netmode status")
+                    .to_string()
+            });
         let net_mode = net.as_ref().map(|s| s.mode.clone()).unwrap_or_default();
         let net_available = net.is_some();
         let net_path = self.net.path();
@@ -2222,7 +2434,7 @@ impl CastApp {
                     .child(
                         Button::new("netmode-wifi")
                             .secondary()
-                            .label("切到 Wi-Fi 上网")
+                            .label(lang.pick("切到 Wi-Fi 上网", "Switch to Wi-Fi"))
                             .disabled(
                                 !net_available || self.net_busy || net_mode == netmode::MODE_WIFI,
                             )
@@ -2233,7 +2445,7 @@ impl CastApp {
                     .child(
                         Button::new("netmode-miracast")
                             .primary()
-                            .label("切到 Miracast 投屏")
+                            .label(lang.pick("切到 Miracast 投屏", "Switch to Miracast"))
                             .disabled(
                                 !net_available
                                     || self.net_busy
@@ -2249,6 +2461,7 @@ impl CastApp {
     }
 
     fn settings_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let connected = self.connected();
         let debug_overlay = self
@@ -2270,17 +2483,31 @@ impl CastApp {
         let mut theme_buttons = Vec::new();
         for choice in ThemeChoice::ALL {
             let button = Button::new(SharedString::from(format!("theme-{}", choice.as_str())))
-                .label(choice.label())
+                .label(choice.label(lang))
                 .compact()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_theme(choice, window, cx);
                 }));
-            theme_buttons.push(if self.theme_choice == choice {
+            theme_buttons.push(if self.prefs.theme == choice {
                 button.primary()
             } else {
                 button.secondary()
             });
         }
+
+        let language_buttons = Language::ALL.map(|choice| {
+            let button = Button::new(SharedString::from(format!("language-{}", choice.as_str())))
+                .label(choice.label())
+                .compact()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_language(choice, window, cx);
+                }));
+            if lang == choice {
+                button.primary()
+            } else {
+                button.secondary()
+            }
+        });
 
         let quality = self.lelink_quality();
         let quality_buttons = config::LelinkQuality::ALL.map(|choice| {
@@ -2304,12 +2531,30 @@ impl CastApp {
             .flex_col()
             .gap_8()
             .child(settings_section(
-                "设备",
+                lang.pick("外观", "Appearance"),
                 &c,
                 vec![
                     settings_control_row(
-                        "设备名称",
-                        "会显示在其他设备的投屏列表中",
+                        lang.pick("界面语言", "Language"),
+                        lang.pick("立即切换界面和托盘语言", "Switch the window and tray language immediately"),
+                        &c,
+                        div().flex().gap_2().flex_shrink_0().children(language_buttons).into_any_element(),
+                    ),
+                    settings_control_row(
+                        lang.pick("主题", "Theme"),
+                        lang.pick("跟随系统外观，或固定使用浅色 / 深色", "Follow the system appearance or use light or dark mode"),
+                        &c,
+                        div().flex().gap_2().flex_shrink_0().children(theme_buttons).into_any_element(),
+                    ),
+                ],
+            ))
+            .child(settings_section(
+                lang.pick("设备", "Device"),
+                &c,
+                vec![
+                    settings_control_row(
+                        lang.pick("设备名称", "Device name"),
+                        lang.pick("会显示在其他设备的投屏列表中", "Shown in the casting list on other devices"),
                         &c,
                         div()
                             .flex_shrink_0()
@@ -2317,13 +2562,13 @@ impl CastApp {
                             .child(
                                 Input::new(&self.name_input)
                                     .id("settings-name")
-                                    .aria_label("设备名称"),
+                                    .aria_label(lang.pick("设备名称", "Device name")),
                             )
                             .into_any_element(),
                     ),
                     settings_control_row(
-                        "DLNA 端口",
-                        "DLNA 接收端监听端口，默认 49494",
+                        lang.pick("DLNA 端口", "DLNA port"),
+                        lang.pick("DLNA 接收端监听端口，默认 49494", "DLNA listening port (default: 49494)"),
                         &c,
                         div()
                             .flex_shrink_0()
@@ -2331,13 +2576,13 @@ impl CastApp {
                             .child(
                                 Input::new(&self.port_input)
                                     .id("settings-port")
-                                    .aria_label("DLNA 端口"),
+                                    .aria_label(lang.pick("DLNA 端口", "DLNA port")),
                             )
                             .into_any_element(),
                     ),
                     settings_control_row(
-                        "模拟电视分辨率",
-                        "重新连接后生效，实际分辨率由手机决定",
+                        lang.pick("模拟电视分辨率", "LeLink resolution"),
+                        lang.pick("重新连接后生效，实际分辨率由手机决定", "Applies on reconnect; your phone determines the actual resolution"),
                         &c,
                         div()
                             .flex()
@@ -2347,12 +2592,12 @@ impl CastApp {
                             .into_any_element(),
                     ),
                     settings_control_row(
-                        "保存名称与端口",
-                        "修改名称或端口会重启对应接收端，正在投屏会断开",
+                        lang.pick("保存名称与端口", "Save name and port"),
+                        lang.pick("修改名称或端口会重启对应接收端，正在投屏会断开", "Changes restart the affected receivers and disconnect active casts"),
                         &c,
                         Button::new("settings-save")
                             .primary()
-                            .label("保存名称与端口")
+                            .label(lang.pick("保存名称与端口", "Save changes"))
                             .disabled(!connected)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_settings(window, cx);
@@ -2362,7 +2607,7 @@ impl CastApp {
                 ],
             ))
             .child(settings_section(
-                "启动",
+                lang.pick("启动", "Startup"),
                 &c,
                 vec![
                     div()
@@ -2381,13 +2626,13 @@ impl CastApp {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c.text)
-                                        .child("开机自动启动"),
+                                        .child(lang.pick("开机自动启动", "Start at login")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(c.muted)
-                                        .child("登录桌面后自动启动投屏中心（接收服务随之启动）"),
+                                        .child(lang.pick("登录桌面后自动启动投屏中心（接收服务随之启动）", "Launch Cast Center and its receiver service when you sign in")),
                                 ),
                         )
                         .child(
@@ -2415,13 +2660,13 @@ impl CastApp {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c.text)
-                                        .child("静默启动"),
+                                        .child(lang.pick("静默启动", "Silent startup")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(c.muted)
-                                        .child("启动时最小化到系统托盘，不弹出主窗口"),
+                                        .child(lang.pick("启动时最小化到系统托盘，不弹出主窗口", "Start in the system tray without opening the main window")),
                                 ),
                         )
                         .child(
@@ -2436,7 +2681,7 @@ impl CastApp {
                 ],
             ))
             .child(settings_section(
-                "调试",
+                lang.pick("调试", "Diagnostics"),
                 &c,
                 vec![
                     div()
@@ -2455,13 +2700,13 @@ impl CastApp {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(c.text)
-                                        .child("显示分辨率与帧率"),
+                                        .child(lang.pick("显示分辨率与帧率", "Show resolution and frame rate")),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .text_color(c.muted)
-                                        .child("投屏画面左下角显示分辨率、右下角显示帧率（绿色）；正在投屏时在本次结束后生效"),
+                                        .child(lang.pick("投屏画面左下角显示分辨率、右下角显示帧率（绿色）；正在投屏时在本次结束后生效", "Show resolution at bottom left and frame rate at bottom right. Changes apply after the current cast ends.")),
                                 ),
                         )
                         .child(
@@ -2475,29 +2720,14 @@ impl CastApp {
                         .into_any_element(),
                 ],
             ))
-            .child(settings_section(
-                "外观",
-                &c,
-                vec![settings_control_row(
-                    "主题",
-                    "跟随系统外观，或固定使用浅色 / 深色",
-                    &c,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_shrink_0()
-                        .children(theme_buttons)
-                        .into_any_element(),
-                )],
-            ))
             .into_any_element()
     }
 
     fn logs_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.prefs.language;
         let c = Palette::get(cx);
         let logs = if self.logs.is_empty() {
-            "暂无日志".to_string()
+            lang.pick("暂无日志", "No logs yet").to_string()
         } else {
             self.logs.clone()
         };
@@ -2521,7 +2751,7 @@ impl CastApp {
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.text)
-                            .child("运行日志"),
+                            .child(Page::Logs.title(lang)),
                     )
                     .child(
                         div()
@@ -2537,7 +2767,7 @@ impl CastApp {
                                         div()
                                             .text_size(px(12.))
                                             .text_color(c.muted)
-                                            .child("自动刷新"),
+                                            .child(lang.pick("自动刷新", "Auto-refresh")),
                                     )
                                     .child(
                                         Switch::new("logs-auto").checked(self.auto_log).on_click(
@@ -2554,7 +2784,7 @@ impl CastApp {
                             .child(
                                 Button::new("logs-refresh")
                                     .secondary()
-                                    .label("刷新")
+                                    .label(lang.pick("刷新", "Refresh"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.refresh_logs(window, cx);
                                     })),
@@ -2640,12 +2870,13 @@ impl CastApp {
         if !self.wireless_missing() {
             return None;
         }
+        let lang = self.prefs.language;
         Some(
             Alert::warning(
                 "receivers-no-wifi",
-                "未检测到无线网卡，Miracast 接收端无法开启。请接入无线网卡或检查驱动后重试。",
+                lang.pick("未检测到无线网卡，Miracast 接收端无法开启。请接入无线网卡或检查驱动后重试。", "Miracast requires a Wi-Fi adapter. Connect one or check its driver and try again."),
             )
-            .title("Miracast 不可用")
+            .title(lang.pick("Miracast 不可用", "Miracast unavailable"))
             .into_any_element(),
         )
     }
@@ -2655,60 +2886,132 @@ impl CastApp {
     }
 
     fn status_summary(&self) -> (&'static str, String) {
+        let lang = self.prefs.language;
         if self.service_busy {
-            ("启动中", "正在启动 cast-hub 接收服务".to_string())
+            (
+                lang.pick("启动中", "Starting"),
+                lang.pick(
+                    "正在启动 cast-hub 接收服务",
+                    "Starting the cast-hub receiver service",
+                )
+                .into(),
+            )
         } else if let Some(status) = &self.status {
             if status.owner.is_empty() {
-                ("已连接", "等待设备投屏".to_string())
+                (
+                    lang.pick("已连接", "Connected"),
+                    lang.pick("等待设备投屏", "Waiting for a device to cast")
+                        .into(),
+                )
             } else {
-                let title = owner_label(&status.owner);
-                ("投屏中", format!("当前来自 {title}"))
+                let title = lang.receiver_name(&status.owner);
+                (
+                    lang.pick("投屏中", "Casting"),
+                    lang.pick(
+                        format!("当前来自 {title}"),
+                        format!("Receiving from {title}"),
+                    ),
+                )
             }
         } else if let Some(err) = &self.conn_error {
-            ("未运行", err.clone())
+            (lang.pick("未运行", "Offline"), err.clone())
         } else {
-            ("连接中", "正在读取 cast-hub 状态".to_string())
+            (
+                lang.pick("连接中", "Connecting"),
+                lang.pick("正在读取 cast-hub 状态", "Checking cast-hub status")
+                    .into(),
+            )
         }
     }
 }
 
-fn owner_label(owner: &str) -> &str {
-    config::tag_title(owner)
+fn device_name_placeholder(lang: Language) -> &'static str {
+    lang.pick("例如: 客厅电视", "e.g. Living room TV")
 }
 
-fn network_title(status: Option<&netmode::Status>) -> &'static str {
+fn network_title(lang: Language, status: Option<&netmode::Status>) -> &'static str {
     match status.map(|status| status.mode.as_str()) {
-        Some(netmode::MODE_WIFI) => "Wi-Fi 上网模式",
-        Some(netmode::MODE_MIRACAST) => "Miracast 投屏模式",
-        Some(netmode::MODE_MIRACAST_STOPPED) => "Miracast 已停止",
-        Some(netmode::MODE_CONFLICT) => "网络模式冲突",
-        Some(netmode::MODE_UNKNOWN) => "未检测到无线网卡",
-        _ => "正在检测无线网卡",
+        Some(netmode::MODE_WIFI) => lang.pick("Wi-Fi 上网模式", "Wi-Fi mode"),
+        Some(netmode::MODE_MIRACAST) => lang.pick("Miracast 投屏模式", "Miracast mode"),
+        Some(netmode::MODE_MIRACAST_STOPPED) => lang.pick("Miracast 已停止", "Miracast stopped"),
+        Some(netmode::MODE_CONFLICT) => lang.pick("网络模式冲突", "Network conflict"),
+        Some(netmode::MODE_UNKNOWN) => lang.pick("未检测到无线网卡", "No Wi-Fi adapter found"),
+        _ => lang.pick("正在检测无线网卡", "Checking for a Wi-Fi adapter"),
     }
 }
 
 /// 网络卡片的一句话说明，细节交给状态栏徽标与「网络模式」页。
-fn network_hint(status: Option<&netmode::Status>) -> &'static str {
+fn network_hint(lang: Language, status: Option<&netmode::Status>) -> &'static str {
     match status.map(|status| status.mode.as_str()) {
-        Some(netmode::MODE_WIFI) => "无线网卡已交还 NetworkManager",
-        Some(netmode::MODE_MIRACAST) => "无线网卡由 cast-p2pd 独占",
-        Some(netmode::MODE_MIRACAST_STOPPED) => "cast-p2pd 未运行，Miracast 暂不可用",
-        Some(netmode::MODE_CONFLICT) => "cast-p2pd 与 NetworkManager 冲突",
-        Some(netmode::MODE_UNKNOWN) => "接入无线网卡后即可使用投屏",
-        Some(_) => "正在读取网络状态",
-        None => "正在读取网络状态",
+        Some(netmode::MODE_WIFI) => lang.pick(
+            "无线网卡已交还 NetworkManager",
+            "NetworkManager controls the Wi-Fi adapter",
+        ),
+        Some(netmode::MODE_MIRACAST) => lang.pick(
+            "无线网卡由 cast-p2pd 独占",
+            "cast-p2pd has exclusive use of the Wi-Fi adapter",
+        ),
+        Some(netmode::MODE_MIRACAST_STOPPED) => lang.pick(
+            "cast-p2pd 未运行，Miracast 暂不可用",
+            "Miracast is unavailable while cast-p2pd is stopped",
+        ),
+        Some(netmode::MODE_CONFLICT) => lang.pick(
+            "cast-p2pd 与 NetworkManager 冲突",
+            "cast-p2pd and NetworkManager are in conflict",
+        ),
+        Some(netmode::MODE_UNKNOWN) => lang.pick(
+            "接入无线网卡后即可使用投屏",
+            "Connect a Wi-Fi adapter to use Miracast",
+        ),
+        _ => lang.pick("正在读取网络状态", "Checking network status"),
     }
 }
 
-fn state_text(receiver: Option<&ReceiverStatus>) -> &'static str {
+fn network_details(lang: Language, status: &netmode::Status) -> String {
+    let mut lines = vec![network_hint(lang, Some(status)).to_string()];
+    if !status.interface.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            lang.pick("网卡", "Adapter"),
+            status.interface
+        ));
+    }
+    lines.push(format!(
+        "cast-p2pd: {}",
+        if status.p2pd_active {
+            lang.pick("运行中", "Running")
+        } else {
+            lang.pick("未运行", "Stopped")
+        }
+    ));
+    lines.push(format!(
+        "{}: {}",
+        lang.pick("NetworkManager 排除", "Unmanaged by NetworkManager"),
+        if status.nm_unmanaged {
+            lang.pick("是", "Yes")
+        } else {
+            lang.pick("否", "No")
+        }
+    ));
+    if !status.nm_state.is_empty() {
+        lines.push(format!(
+            "{}: {}",
+            lang.pick("NetworkManager 状态", "NetworkManager status"),
+            status.nm_state
+        ));
+    }
+    lines.join("\n")
+}
+
+fn state_text(lang: Language, receiver: Option<&ReceiverStatus>) -> &'static str {
     match receiver {
-        Some(r) if !r.enabled => "已关闭",
+        Some(r) if !r.enabled => lang.pick("已关闭", "Off"),
         Some(r) => match r.state.as_str() {
-            "casting" => "正在投屏",
-            "suspended" => "已暂停",
-            _ => "等待连接",
+            "casting" => lang.pick("正在投屏", "Casting"),
+            "suspended" => lang.pick("已暂停", "Paused"),
+            _ => lang.pick("等待连接", "Ready"),
         },
-        None => "未知",
+        None => lang.pick("未知", "Unknown"),
     }
 }
 
@@ -2832,16 +3135,16 @@ fn receiver_toggle(
         .into_any_element()
 }
 
-fn receiver_busy_chip(tag: &'static str, target: bool, c: &Palette) -> AnyElement {
+fn receiver_busy_chip(lang: Language, tag: &'static str, target: bool, c: &Palette) -> AnyElement {
     chip_shell(c.blue_soft, c.blue)
         .id(SharedString::from(format!("receiver-busy-{tag}")))
         .test_support()
         .gap_1()
         .child(Spinner::new().with_size(Size::Small).color(c.blue))
         .child(if target {
-            "正在启用…"
+            lang.pick("正在启用…", "Enabling…")
         } else {
-            "正在关闭…"
+            lang.pick("正在关闭…", "Disabling…")
         })
         .into_any_element()
 }
@@ -2943,6 +3246,7 @@ impl Render for CastApp {
                             .child(
                                 div()
                                     .id(scroll_id)
+                                    .test_support()
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
@@ -2967,7 +3271,8 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        TestAppContext, WindowBounds, WindowHandle, WindowOptions as TestWindowOptions, point, size,
+        ScrollDelta, TestAppContext, WindowBounds, WindowHandle,
+        WindowOptions as TestWindowOptions, point, size,
     };
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -3074,10 +3379,10 @@ mod tests {
             self.status.lock().unwrap().clone()
         }
 
-        fn switch(&self, mode: &str) -> Result<String, String> {
+        fn switch(&self, mode: &str) -> Result<(), NetSwitchError> {
             self.switched.lock().unwrap().push(mode.into());
             self.status.lock().unwrap().mode = mode.into();
-            Ok(format!("已切换到 {mode}"))
+            Ok(())
         }
 
         fn path(&self) -> String {
@@ -3135,7 +3440,9 @@ mod tests {
                 |window, cx| {
                     let hub_api: Arc<dyn HubApi> = hub.clone();
                     let net_api: Arc<dyn NetmodeApi> = net.clone();
-                    cx.new(|cx| CastApp::new(window, cx, hub_api, net_api, false))
+                    cx.new(|cx| {
+                        CastApp::new(window, cx, hub_api, net_api, UiPrefs::default(), false)
+                    })
                 },
             )
             .expect("open window");
@@ -3165,6 +3472,47 @@ mod tests {
             window.render_frame(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn switches_language_while_offline_without_changing_unsaved_input(cx: &mut TestAppContext) {
+        let hub = Arc::new(MockHub::new(sample_status()));
+        let net = Arc::new(MockNet::new(netmode::MODE_UNKNOWN));
+        let (handle, app) = open(cx, hub.clone(), net);
+        render(cx, handle, &app);
+        goto(cx, handle, "nav-settings");
+        cx.simulate_window_resize(handle.into(), size(px(820.), px(560.)));
+        cx.update_window(handle.into(), |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.apply_status(Err("diagnostic".into()), window, cx);
+                app.name_input.update(cx, |input, cx| {
+                    input.set_value("Unsaved name", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            for (choice, expected_device_name, expected_status) in [
+                (Language::En, "Device name", "Offline"),
+                (Language::ZhCn, "设备名称", "未运行"),
+            ] {
+                let id = SharedString::from(format!("language-{}", choice.as_str()));
+                let button = window.find(id.clone());
+                assert!(button.visible());
+                assert!(button.bounds().right() <= window.viewport_size().width);
+                window.click(id, cx);
+                window.render_frame(cx);
+                let input = window.find("settings-name");
+                assert_eq!(input.label(), Some(expected_device_name));
+                assert_eq!(input.placeholder(), Some(device_name_placeholder(choice)));
+                let app = app.read(cx);
+                assert_eq!(app.prefs.language, choice);
+                assert_eq!(app.name_input.read(cx).value().as_ref(), "Unsaved name");
+                let tray = app.tray_snapshot();
+                assert_eq!(tray.language, choice);
+                assert_eq!(tray.summary, expected_status);
+            }
+        })
+        .unwrap();
+        assert!(hub.commands().is_empty());
     }
 
     #[gpui_kit::test]
@@ -3556,6 +3904,9 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert_layout(window, 2);
+            app.update(cx, |app, cx| app.set_language(Language::En, window, cx));
+            window.render_frame(cx);
+            assert_layout(window, 2);
         })
         .unwrap();
 
@@ -3685,6 +4036,11 @@ mod tests {
         goto(cx, handle, "nav-settings");
 
         cx.update_window(handle.into(), |_, window, cx| {
+            window.scroll(
+                "page-scroll-settings",
+                ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                cx,
+            );
             assert_eq!(window.find("debug-overlay").checked(), Some(true));
             window.click("debug-overlay", cx);
         })
