@@ -8,13 +8,17 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cast_core::autostart;
-use cast_core::config::{AIRPLAY, Config, DLNA, LELINK, MIRACAST, TAGS, WindowMode, is_tag};
+use cast_core::config::{
+    AIRPLAY, Config, DLNA, LELINK, LelinkQuality, MIRACAST, TAGS, WindowMode, is_tag,
+};
 use cast_core::ipc::{ReceiverStatus, Status, hub_socket_path};
 use cast_core::logbus::LogBus;
 
 use crate::lelink::Lelink;
 use crate::miracast::Miracast;
 use crate::process::{Daemon, Event, EventKind};
+
+const SET_USAGE: &str = "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set lelink-quality 720p|1080p|1440p | set autostart on|off | set silent-start on|off";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -76,6 +80,7 @@ impl Hub {
             cfg.enabled(LELINK),
             cfg.fullscreen_for(LELINK),
             cfg.debug_overlay,
+            cfg.lelink_quality,
         );
         let mut hub = Self {
             log,
@@ -326,7 +331,7 @@ impl Hub {
             }
             "set" => {
                 if parts.len() < 3 {
-                    return "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off".into();
+                    return SET_USAGE.into();
                 }
                 match parts[1] {
                     "window-default" => {
@@ -385,6 +390,18 @@ impl Hub {
                             _ => return "ERR usage: set overlay on|off".into(),
                         };
                         match self.set_debug_overlay(on) {
+                            Ok(()) => "OK".into(),
+                            Err(err) => format!("ERR {err}"),
+                        }
+                    }
+                    "lelink-quality" => {
+                        let [_, _, quality] = parts.as_slice() else {
+                            return "ERR usage: set lelink-quality 720p|1080p|1440p".into();
+                        };
+                        let Some(quality) = LelinkQuality::parse(quality) else {
+                            return "ERR usage: set lelink-quality 720p|1080p|1440p".into();
+                        };
+                        match self.set_lelink_quality(quality) {
                             Ok(()) => "OK".into(),
                             Err(err) => format!("ERR {err}"),
                         }
@@ -570,6 +587,19 @@ impl Hub {
             "hub",
             &format!("{} 投屏窗口模式: {}", tag, window_mode_label(mode)),
         );
+        Ok(())
+    }
+
+    fn set_lelink_quality(&mut self, quality: LelinkQuality) -> Result<(), String> {
+        if self.cfg.lelink_quality != quality {
+            let mut config = self.cfg.clone();
+            config.lelink_quality = quality;
+            config
+                .save_to(&self.cfg_path)
+                .map_err(|err| err.to_string())?;
+            self.cfg = config;
+            self.lelink.set_quality(quality);
+        }
         Ok(())
     }
 
@@ -882,10 +912,7 @@ mod tests {
         assert_eq!(h.dispatch("logs 10"), "[hub] hello");
         assert_eq!(h.dispatch("set name  客厅  "), "OK");
         assert_eq!(h.cfg.name, "客厅");
-        assert_eq!(
-            h.dispatch("set name   "),
-            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off"
-        );
+        assert_eq!(h.dispatch("set name   "), SET_USAGE);
         assert_eq!(h.dispatch("set dlna-port 50000"), "OK");
         assert_eq!(h.cfg.dlna_port, 50000);
         assert_eq!(h.dispatch("set dlna-port 0"), "ERR 端口无效: 0");
@@ -1001,10 +1028,7 @@ mod tests {
             h.dispatch("set overlay bogus"),
             "ERR usage: set overlay on|off"
         );
-        assert_eq!(
-            h.dispatch("set overlay"),
-            "ERR usage: set name <name> | set dlna-port <port> | set window-default fullscreen|window | set window <tag> follow|fullscreen|window | set overlay on|off | set autostart on|off | set silent-start on|off"
-        );
+        assert_eq!(h.dispatch("set overlay"), SET_USAGE);
 
         assert_eq!(h.dispatch("set overlay on"), "OK");
         h.handle_event(ev(AIRPLAY, EventKind::Active, 0));
@@ -1013,6 +1037,28 @@ mod tests {
         assert!(!h.pending_overlay_dlna);
         h.handle_event(ev(AIRPLAY, EventKind::Idle, 0));
         assert!(!h.pending_overlay_airplay);
+        let _ = std::fs::remove_file(&h.cfg_path);
+    }
+
+    #[test]
+    fn dispatch_lelink_quality_updates_status_and_saved_config() {
+        let mut h = test_hub();
+        assert_eq!(h.snapshot().config.lelink_quality, LelinkQuality::P1080);
+        for quality in LelinkQuality::ALL {
+            assert_eq!(
+                h.dispatch(&format!("set lelink-quality {}", quality.as_str())),
+                "OK"
+            );
+            assert_eq!(h.snapshot().config.lelink_quality, quality);
+            assert_eq!(
+                Config::load_from(&h.cfg_path).unwrap().lelink_quality,
+                quality
+            );
+        }
+        for command in ["set lelink-quality native", "set lelink-quality 720p extra"] {
+            assert!(h.dispatch(command).starts_with("ERR "));
+            assert_eq!(h.snapshot().config.lelink_quality, LelinkQuality::P1440);
+        }
         let _ = std::fs::remove_file(&h.cfg_path);
     }
 
